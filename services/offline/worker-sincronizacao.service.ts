@@ -3,6 +3,7 @@ import { listarPendentes, atualizarStatus, incrementarTentativas, lerPayload } f
 import { registrarEventoAuditoriaLocal } from "./auditoria-local.service";
 import { obterConfiguracao, definirConfiguracao } from "./configuracao-local.service";
 import { registrarLog } from "./logs.service";
+import { marcarLicencaSuspensaLocal } from "./licenca-local.service";
 import { EVENTO_ATUALIZAR_REVISAO } from "@/lib/vendas/eventos";
 import { verificarIntegridadeFila } from "./integridade.service";
 import { sincronizarVendaAction, PayloadVendaFila, ResultadoSincronizarVenda } from "@/lib/offline-sync/sincronizar-venda-action";
@@ -144,7 +145,10 @@ export async function processarFilaSincronizacao(
       break;
     }
     if (resultado === "retida") retidas++;
-    else if (resultado === "sucesso") sucesso++;
+    else if (resultado === "sucesso") {
+      sucesso++;
+      await marcarLicencaSuspensaLocal(false); // o servidor aceitou: a licença está regular
+    }
     else if (resultado === "conflito_resolvido") {
       sucesso++;
       conflitosResolvidos++;
@@ -221,6 +225,15 @@ async function processarItemVenda(
     return "sucesso";
   }
 
+  if (resultado.licencaSuspensa) {
+    // Licença suspensa: a venda NUNCA é descartada nem marcada como falha. Fica pendente, sem contar tentativa,
+    // e é enviada sozinha quando a assinatura for regularizada.
+    await atualizarStatus(item.id, "pendente", resultado.erro);
+    await marcarLicencaSuspensaLocal(true);
+    await registrarLog("SYNC", "aviso", "Sincronização pausada: assinatura suspensa. As vendas pendentes estão preservadas e serão enviadas após a regularização.");
+    return "requer_login";
+  }
+
   if (resultado.requerLogin) {
     // Não é falha da venda: não conta tentativa nem aumenta o atraso (backoff).
     await atualizarStatus(item.id, "pendente", resultado.erro);
@@ -294,6 +307,13 @@ async function processarItemCaixa(
       detalhes: `caixa ${op.tipo}${resultado.jaExistia ? " (já existia no servidor)" : ""}`,
     });
     return resultado.jaExistia ? "conflito_resolvido" : "sucesso";
+  }
+
+  if (resultado.licencaSuspensa) {
+    await atualizarStatus(item.id, "pendente", resultado.erro);
+    await marcarLicencaSuspensaLocal(true);
+    await registrarLog("SYNC", "aviso", "Sincronização do caixa pausada: assinatura suspensa (operações preservadas).");
+    return "requer_login";
   }
 
   if (resultado.requerLogin) {

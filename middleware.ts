@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { COOKIE_SESSAO, rotaPublica } from "@/lib/auth/constantes";
+import { COOKIE_SESSAO, rotaApiPublica, rotaPublica } from "@/lib/auth/constantes";
 
 /**
  * Primeira barreira (roda no Edge, sem acesso ao banco): quem não traz nem o
@@ -27,6 +27,8 @@ export function middleware(request: NextRequest) {
   };
 
   if (rotaPublica(pathname)) return seguir();
+  // Webhook do Asaas: caminho exato; a autenticação (token em cabeçalho) é feita pelo próprio handler.
+  if (rotaApiPublica(pathname)) return seguir();
 
   const temCookie = Boolean(request.cookies.get(COOKIE_SESSAO)?.value);
   if (temCookie) return seguir();

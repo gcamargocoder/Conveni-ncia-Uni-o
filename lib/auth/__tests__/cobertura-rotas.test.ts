@@ -71,8 +71,19 @@ describe("toda página existente: pública só se estiver em ROTAS_PUBLICAS", ()
 });
 
 describe("não há Route Handlers nem API própria sem guard", () => {
-  it("não existe route.ts/route.js em app/ (qualquer um novo precisa de guard e destes testes)", () => {
-    expect(todos.map(rel).filter((f) => /^app\/.*route\.(ts|js|tsx)$/.test(f))).toEqual([]);
+  it("o ÚNICO route.ts de app/ é o webhook do Asaas (qualquer outro novo precisa de guard e destes testes)", () => {
+    expect(todos.map(rel).filter((f) => /^app\/.*route\.(ts|js|tsx)$/.test(f))).toEqual(["app/api/webhooks/asaas/route.ts"]);
+  });
+
+  it("o webhook é público no middleware só no caminho EXATO e só o handler o autentica (token no cabeçalho)", () => {
+    expect(middleware(req("/api/webhooks/asaas", { metodo: "POST" })).status).toBe(200);
+    for (const outro of ["/api/webhooks/asaas/", "/api/webhooks/asaas/x", "/api/webhooks", "/api/webhooks/outro", "/api/backup"]) {
+      expect(middleware(req(outro, { metodo: "POST" })).status, outro).toBe(401);
+    }
+    const fonte = fs.readFileSync(path.join(RAIZ, "app/api/webhooks/asaas/route.ts"), "utf8");
+    expect(fonte).toMatch(/export async function POST/);
+    expect(fonte).not.toMatch(/export async function (GET|PUT|PATCH|DELETE)/);
+    expect(fonte).toContain("receberWebhook(");
   });
 
   it("/api/* sem cookie responde 401 (JSON), nunca conteúdo", async () => {

@@ -493,3 +493,183 @@ model AutorizacaoCaixa {
   @@index([expira_em])
   @@map("autorizacoes_caixa")
 }
+
+// ---------------------------------------------------------------------------
+// Assinatura e licenciamento (módulo isolado das operações comerciais da conveniência).
+// Nada aqui é lido pelo PDV: o bloqueio acontece só na porta de entrada (verificarAcesso/exigirSessao).
+// Datas de calendário (vencimento, início, fim) são @db.Date: dia civil de America/Sao_Paulo, sem fuso.
+// ---------------------------------------------------------------------------
+
+model Organizacao {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  nome           String
+  documento      String? // CPF/CNPJ (só dígitos), exigido pelo Asaas para criar o cliente
+  email_cobranca String?
+  created_at     DateTime @default(now()) @db.Timestamptz(6)
+  updated_at     DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+
+  assinaturas  Assinatura[]
+  notificacoes LicencaNotificacao[]
+  historico    LicencaHistorico[]
+
+  @@map("organizacoes")
+}
+
+model Plano {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  codigo            String   @unique // ANUAL | MENSAL
+  nome              String
+  meses_contrato    Int? // ANUAL = 12; MENSAL = null (prazo indeterminado)
+  valor_centavos    Int? // null = preço AINDA NÃO DEFINIDO (não há contratação enquanto for null)
+  adesao_centavos   Int? // taxa de implantação/adesão: null = não existe; nunca é somada à mensalidade
+  dias_aviso_atraso Int      @default(5) // dias corridos de atraso para o segundo aviso
+  dias_suspensao    Int      @default(10) // dias corridos de atraso para suspender o acesso
+  politica_validada Boolean  @default(false) // a tolerância deste plano foi aprovada comercialmente?
+  ativo             Boolean  @default(true)
+  created_at        DateTime @default(now()) @db.Timestamptz(6)
+  updated_at        DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+
+  assinaturas Assinatura[]
+
+  @@map("planos")
+}
+
+model Assinatura {
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizacao_id          String    @db.Uuid
+  plano_id                String    @db.Uuid
+  estado                  String    @default("AGUARDANDO_PAGAMENTO") // último estado calculado (lib/licenca/politica.ts)
+  asaas_customer_id       String?
+  conciliada_ok_em        DateTime? @db.Timestamptz(6) // última conciliação com o Asaas que DEU CERTO
+  conciliacao_tentada_em  DateTime? @db.Timestamptz(6)
+  cancelamento_pedido_em  DateTime? @db.Timestamptz(6)
+  cancelamento_motivo     String?
+  cancelamento_efetivo_em DateTime? @db.Date // fim do período já pago: depois dele o acesso é encerrado
+  // Ação manual do administrador da plataforma (sempre com justificativa e auditoria): SUSPENSA | LIBERADA
+  override_estado         String?
+  override_motivo         String?
+  override_por            String?   @db.Uuid
+  override_em             DateTime? @db.Timestamptz(6)
+  override_ate            DateTime? @db.Date // LIBERADA vence nesta data (no máximo 30 dias)
+  created_at              DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at              DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+
+  organizacao  Organizacao          @relation(fields: [organizacao_id], references: [id])
+  plano        Plano                @relation(fields: [plano_id], references: [id])
+  contratos    Contrato[]
+  cobrancas    Cobranca[]
+  historico    LicencaHistorico[]
+  notificacoes LicencaNotificacao[]
+
+  @@index([organizacao_id])
+  @@map("assinaturas")
+}
+
+model Contrato {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assinatura_id         String    @db.Uuid
+  ciclo_numero          Int // 1 = contratação; 2+ = renovações
+  tipo                  String // ANUAL | MENSAL (snapshot do plano)
+  valor_mensal_centavos Int // snapshot: mudar o preço do plano não altera contratos existentes
+  parcelas_previstas    Int? // ANUAL = 12; MENSAL = null
+  inicio                DateTime  @db.Date
+  fim                   DateTime? @db.Date // ANUAL: vencimento da 12ª parcela; MENSAL: null
+  status                String    @default("AGUARDANDO_PAGAMENTO") // AGUARDANDO_PAGAMENTO | ATIVO | ENCERRADO | CANCELADO
+  asaas_subscription_id String?   @unique
+  aceite_em             DateTime  @db.Timestamptz(6)
+  aceite_usuario_id     String?   @db.Uuid
+  aceite_ip             String?
+  created_at            DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at            DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+
+  assinatura Assinatura @relation(fields: [assinatura_id], references: [id])
+  cobrancas  Cobranca[]
+
+  @@unique([assinatura_id, ciclo_numero])
+  @@map("contratos")
+}
+
+model Cobranca {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  contrato_id      String    @db.Uuid
+  assinatura_id    String    @db.Uuid
+  numero_parcela   Int
+  vencimento       DateTime  @db.Date
+  valor_centavos   Int
+  status           String    @default("PENDENTE") // PENDENTE | CONFIRMADA | RECUSADA | ESTORNADA | CANCELADA (atraso é DERIVADO da data)
+  asaas_payment_id String?   @unique
+  asaas_status     String?
+  fatura_url       String?
+  paga_em          DateTime? @db.Timestamptz(6)
+  ultimo_evento_em DateTime? @db.Timestamptz(6) // dateCreated do último evento aplicado (ordem/atraso de webhooks)
+  created_at       DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at       DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+
+  contrato   Contrato   @relation(fields: [contrato_id], references: [id])
+  assinatura Assinatura @relation(fields: [assinatura_id], references: [id])
+
+  @@unique([contrato_id, numero_parcela])
+  @@index([assinatura_id, status])
+  @@index([vencimento])
+  @@map("cobrancas")
+}
+
+model EventoAsaas {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  asaas_event_id String    @unique // id do evento (idempotência: o Asaas entrega "pelo menos uma vez")
+  tipo           String
+  recurso_id     String? // payment.id / subscription.id / checkout.id
+  payload        Json
+  status         String    @default("RECEBIDO") // RECEBIDO | PROCESSADO | IGNORADO | ERRO
+  erro           String?
+  tentativas     Int       @default(0)
+  ocorrido_em    DateTime? @db.Timestamptz(6) // dateCreated informado pelo Asaas
+  recebido_em    DateTime  @default(now()) @db.Timestamptz(6)
+  processado_em  DateTime? @db.Timestamptz(6)
+
+  @@index([status])
+  @@index([recurso_id])
+  @@map("eventos_asaas")
+}
+
+model LicencaHistorico {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assinatura_id  String?  @db.Uuid // nulo em ações que não pertencem a uma assinatura (ex.: preço de plano)
+  organizacao_id String?  @db.Uuid
+  tipo           String // ESTADO | ACAO
+  de_estado      String?
+  para_estado    String?
+  origem         String // WEBHOOK | CONCILIACAO | SISTEMA | CLIENTE | ADMIN
+  acao           String? // ex.: SUSPENDER_MANUAL, LIBERAR_MANUAL, RENOVAR, CANCELAR
+  motivo         String?
+  usuario_id     String?  @db.Uuid
+  detalhes       Json?
+  created_at     DateTime @default(now()) @db.Timestamptz(6)
+
+  assinatura  Assinatura?  @relation(fields: [assinatura_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  organizacao Organizacao? @relation(fields: [organizacao_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([assinatura_id, created_at])
+  @@map("licenca_historico")
+}
+
+model LicencaNotificacao {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizacao_id String    @db.Uuid
+  assinatura_id  String    @db.Uuid
+  tipo           String
+  chave          String // dedupe: a mesma notificação nunca é criada duas vezes por assinatura
+  severidade     String    @default("INFO") // INFO | AVISO | CRITICA
+  titulo         String
+  mensagem       String
+  lida_em        DateTime? @db.Timestamptz(6)
+  email_status   String    @default("NAO_CONFIGURADO") // NAO_CONFIGURADO | ENVIADO | FALHA — nunca finge envio
+  created_at     DateTime  @default(now()) @db.Timestamptz(6)
+
+  organizacao Organizacao @relation(fields: [organizacao_id], references: [id])
+  assinatura  Assinatura  @relation(fields: [assinatura_id], references: [id])
+
+  @@unique([assinatura_id, chave])
+  @@index([organizacao_id, lida_em])
+  @@map("licenca_notificacoes")
+}

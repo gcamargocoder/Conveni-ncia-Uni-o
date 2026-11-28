@@ -90,6 +90,8 @@ const PAGINAS_SEM_GUARDA: Record<string, string> = {
   "app/(dashboard)/sincronizacao/page.tsx": 'página de cliente; protegida pelo layout "app/(dashboard)/sincronizacao/layout.tsx"',
 };
 
+const PAGINAS_PERMITIDAS_SUSPENSA = new Set(["app/assinatura/page.tsx", "app/assinatura/plataforma/page.tsx", "app/suporte/page.tsx"]);
+
 describe("toda página privada exige sessão no servidor", () => {
   const paginas = listar(path.join(RAIZ, "app"), (a) => /[\\/]page\.tsx$/.test(a));
 
@@ -101,11 +103,18 @@ describe("toda página privada exige sessão no servidor", () => {
     const rel = relativo(pagina);
     it(rel, () => {
       if (rel in PAGINAS_SEM_GUARDA) return;
-      expect(fs.readFileSync(pagina, "utf8"), `${rel} não chama exigirSessao()/exigirAdmin()`).toMatch(
-        /await (exigirSessao|exigirAdmin)\(\)/
-      );
+      const fonte = fs.readFileSync(pagina, "utf8");
+      expect(fonte, `${rel} não chama exigirSessao()/exigirAdmin()`).toMatch(/await (exigirSessao|exigirAdmin)\(/);
+      // Só estas páginas continuam acessíveis com a assinatura SUSPENSA; qualquer outra com a opção quebra o teste.
+      if (!PAGINAS_PERMITIDAS_SUSPENSA.has(rel)) expect(fonte, `${rel} não pode usar permitirSuspensa`).not.toContain("permitirSuspensa");
     });
   }
+
+  it("as páginas liberadas na suspensão são exatamente Assinatura, área da plataforma e Suporte", () => {
+    for (const rel of PAGINAS_PERMITIDAS_SUSPENSA) {
+      expect(fs.readFileSync(path.join(RAIZ, rel), "utf8"), rel).toContain("permitirSuspensa: true");
+    }
+  });
 
   it("a página de sincronização (cliente) é protegida por um layout de servidor", () => {
     const layout = fs.readFileSync(path.join(RAIZ, "app/(dashboard)/sincronizacao/layout.tsx"), "utf8");

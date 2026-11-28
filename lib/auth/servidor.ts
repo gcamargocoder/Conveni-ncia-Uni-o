@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { validarSessao, SessaoAtiva } from "@/services/auth/sessao.service";
 import { COOKIE_SESSAO, EM_PRODUCAO } from "@/lib/auth/constantes";
 import { ipDoCliente } from "@/lib/auth/ip";
+import { estadoDaLicenca, MENSAGEM_LICENCA_SUSPENSA } from "@/lib/licenca/guarda";
 
 /**
  * Camada de autenticação para código de SERVIDOR (páginas, Server Actions).
@@ -50,24 +51,41 @@ async function caminhoAtual(): Promise<string> {
   return (await headers()).get("x-pathname") ?? "/";
 }
 
-/** Para páginas e layouts: sem sessão válida, redireciona para /login. */
-export async function exigirSessao(): Promise<SessaoAtiva> {
+export interface OpcoesPagina {
+  /**
+   * true = a página continua acessível com a assinatura SUSPENSA (só Assinatura e Suporte). Todas as demais páginas
+   * redirecionam para /assinatura quando a licença está suspensa (bloqueio no servidor; esconder botão não basta).
+   */
+  permitirSuspensa?: boolean;
+}
+
+/** Para páginas e layouts: sem sessão válida, redireciona para /login. Licença suspensa → /assinatura. */
+export async function exigirSessao(opcoes: OpcoesPagina = {}): Promise<SessaoAtiva> {
   const sessao = await obterSessaoAtual();
   if (!sessao) {
     const destino = await caminhoAtual();
     redirect(destino === "/" ? "/login" : `/login?next=${encodeURIComponent(destino)}`);
   }
+  if (!opcoes.permitirSuspensa && (await estadoDaLicenca()).bloqueado) redirect("/assinatura");
   return sessao;
 }
 
 /** Para páginas administrativas: logado mas sem ser admin volta ao início. */
-export async function exigirAdmin(): Promise<SessaoAtiva> {
-  const sessao = await exigirSessao();
+export async function exigirAdmin(opcoes: OpcoesPagina = {}): Promise<SessaoAtiva> {
+  const sessao = await exigirSessao(opcoes);
   if (sessao.usuario.papel !== "admin") redirect("/");
   return sessao;
 }
 
-export type ResultadoAcesso = { ok: true; sessao: SessaoAtiva } | { ok: false; erro: string };
+export type ResultadoAcesso = { ok: true; sessao: SessaoAtiva } | { ok: false; erro: string; codigo?: "LICENCA_SUSPENSA" };
+
+export interface OpcoesAcesso {
+  /**
+   * "isento" = a ação continua permitida com a licença SUSPENSA (apenas as da própria tela Assinatura).
+   * Padrão ("exigir"): licença suspensa recusa a chamada, inclusive chamadas diretas que não passam pela interface.
+   */
+  licenca?: "exigir" | "isento";
+}
 
 /**
  * Para Server Actions: nunca redireciona nem lança — devolve um resultado
@@ -75,7 +93,7 @@ export type ResultadoAcesso = { ok: true; sessao: SessaoAtiva } | { ok: false; e
  * (exceto as públicas de login/recuperação) precisa chamar isto como primeira
  * instrução; um teste automatizado garante.
  */
-export async function verificarAcesso(nivel: "usuario" | "admin" = "usuario"): Promise<ResultadoAcesso> {
+export async function verificarAcesso(nivel: "usuario" | "admin" = "usuario", opcoes: OpcoesAcesso = {}): Promise<ResultadoAcesso> {
   let sessao: SessaoAtiva | null = null;
   try {
     sessao = await obterSessaoAtual();
@@ -84,6 +102,9 @@ export async function verificarAcesso(nivel: "usuario" | "admin" = "usuario"): P
   }
   if (!sessao) return { ok: false, erro: MENSAGEM_NAO_AUTENTICADO };
   if (nivel === "admin" && sessao.usuario.papel !== "admin") return { ok: false, erro: MENSAGEM_NAO_AUTORIZADO };
+  if (opcoes.licenca !== "isento" && (await estadoDaLicenca()).bloqueado) {
+    return { ok: false, erro: MENSAGEM_LICENCA_SUSPENSA, codigo: "LICENCA_SUSPENSA" };
+  }
   return { ok: true, sessao };
 }
 

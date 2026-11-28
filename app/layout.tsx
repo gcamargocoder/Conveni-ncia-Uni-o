@@ -13,6 +13,9 @@ import { InstalarAppBotao } from "@/components/pwa/InstalarAppBotao";
 import { SessaoProvider } from "@/components/auth/SessaoProvider";
 import { GuardaSessao } from "@/components/auth/GuardaSessao";
 import { obterSessaoAtual } from "@/lib/auth/servidor";
+import { estadoDaLicenca } from "@/lib/licenca/guarda";
+import { AvisoLicenca } from "@/components/assinatura/AvisoLicenca";
+import { SincronizaLicencaLocal } from "@/components/assinatura/SincronizaLicencaLocal";
 import { rotaPublica } from "@/lib/auth/constantes";
 import "./globals.css";
 
@@ -77,6 +80,9 @@ export default async function RootLayout({ children }: { children: React.ReactNo
     redirect(`/login?next=${encodeURIComponent(caminho)}`);
   }
 
+  // Estado da licença avaliado no SERVIDOR (só para quem tem sessão e fora da cópia neutra do service worker).
+  const licenca = sessao && !neutra ? await estadoDaLicenca() : null;
+
   return (
     <html lang="pt-BR" className={manrope.variable} suppressHydrationWarning>
       <body className="bg-slate-50 text-slate-900 font-sans" suppressHydrationWarning>
@@ -91,12 +97,16 @@ export default async function RootLayout({ children }: { children: React.ReactNo
                 <>
                   <SincronizacaoInicial />
                   <WorkerSincronizacao />
+                  {licenca && <SincronizaLicencaLocal suspensa={licenca.bloqueado} />}
                 </>
               )}
               <IndicadorConexao />
               {sessao ? (
                 <GuardaSessao>
-                  <AppShell>{children}</AppShell>
+                  <AppShell>
+                    {licenca && <AvisoLicenca licenca={licenca} />}
+                    {children}
+                  </AppShell>
                 </GuardaSessao>
               ) : (
                 <AppShell comMenu={false}>{children}</AppShell>
