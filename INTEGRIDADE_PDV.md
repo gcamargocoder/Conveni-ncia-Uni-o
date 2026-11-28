@@ -33,8 +33,8 @@ ao administrador, até uma pessoa decidir.
 | **bloqueante** | quantidade ≤ 0/NaN, preço inválido, id inválido, produto ou funcionário inexistente, fiado sem cliente | ninguém aprova: a venda é inaproveitável; o administrador só pode rejeitar (mantém o registro) |
 | **divergência** | preço diferente do cadastro, funcionário inativo/removido/sem permissão, produto ou cliente inativo, total incoerente | **administrador** aprova (grava com os valores informados) ou rejeita, em **Vendas em revisão** (`/vendas-revisao`) |
 
-Exceções legítimas **não são adivinhadas pelo sistema**: hoje não existe desconto nem preço diferenciado
-implementado (`PRODUCT_RULES.md` §2). A única exceção real é o **preço que mudou enquanto o aparelho estava
+Exceções legítimas **não são adivinhadas pelo sistema**: o **preço original** de cada item continua tendo de
+bater com o cadastro (o desconto é informado À PARTE, nunca embutido no preço; ver `DESCONTOS_PDV.md`). A única exceção real é o **preço que mudou enquanto o aparelho estava
 offline**; ela cai em "divergência" e é autorizada explicitamente por um administrador.
 
 ### Aprovação: revalidação e atomicidade

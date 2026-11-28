@@ -17,7 +17,8 @@ interface ImpressaoRelatoriosProps {
   truncado?: boolean;
   resumoPagamento: ResumoPorFormaPagamento[];
   totalGeral: number;
-  vendas: (VendaRelatorio & { funcionario_nome: string })[];
+  /** `desconto`/`desconto_modo`: opcionais (vendas antigas não têm). `total` já é o valor final com desconto. */
+  vendas: (VendaRelatorio & { funcionario_nome: string; desconto?: number; desconto_modo?: "NONE" | "ITEM" | "SALE" })[];
   estoque: EstoqueAtual[];
   contasFiadoPendentes: ContaReceberPendente[];
 }
@@ -181,7 +182,14 @@ export function ImpressaoRelatorios({
                   <tr key={v.id} className="border-b border-slate-200">
                     <td className="py-1.5 pr-2 whitespace-nowrap">{formatarDataHora(v.created_at)}</td>
                     <td className="py-1.5 pr-2">{v.funcionario_nome}</td>
-                    <td className="py-1.5 pr-2 whitespace-nowrap">R$ {v.total.toFixed(2)}</td>
+                    <td className="py-1.5 pr-2 whitespace-nowrap">
+                      R$ {v.total.toFixed(2)}
+                      {v.desconto_modo && v.desconto_modo !== "NONE" && (v.desconto ?? 0) > 0 && (
+                        <span className="block text-[10px] text-slate-600">
+                          {v.desconto_modo === "ITEM" ? "desc. produtos" : "desc. total"} − R$ {(v.desconto ?? 0).toFixed(2)}
+                        </span>
+                      )}
+                    </td>
                     <td className="py-1.5 capitalize">
                       {v.forma_pagamento}
                       {v.cancelada ? " (cancelada)" : ""}

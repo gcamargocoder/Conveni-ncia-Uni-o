@@ -175,6 +175,13 @@ export interface VendaLocal {
   status: StatusVendaLocal;
   cancelada: boolean;
   criado_em: string;
+  /** Descontos (campos OPCIONAIS: vendas antigas do aparelho não os têm = sem desconto). `total` é o total FINAL. */
+  subtotal?: number;
+  desconto_modo?: "NONE" | "ITEM" | "SALE";
+  /** Desconto no total, como o operador informou. */
+  desconto_venda?: { tipo: "valor" | "percentual"; valor: number } | null;
+  /** Desconto efetivo total em reais. */
+  desconto_total?: number;
 }
 
 export interface ItemVendaLocal {
@@ -183,7 +190,13 @@ export interface ItemVendaLocal {
   produto_id: string;
   produto_nome: string;
   quantidade: number;
+  /** Preço ORIGINAL (cadastro). */
   preco_unitario: number;
+  /** Desconto por produto, por unidade, como informado (opcional: itens antigos não têm). */
+  desconto?: { tipo: "valor" | "percentual"; valor: number } | null;
+  /** Desconto efetivo por unidade em reais e preço final por unidade (opcionais). */
+  desconto_unitario?: number;
+  preco_final?: number;
 }
 
 export interface ItemCarrinhoLocal {
@@ -192,6 +205,8 @@ export interface ItemCarrinhoLocal {
   preco_unitario: number;
   quantidade: number;
   atualizado_em: string;
+  /** Desconto por produto do item no carrinho (opcional: carrinhos antigos não têm). */
+  desconto?: { tipo: "valor" | "percentual"; valor: number } | null;
 }
 
 export type TipoEventoAuditoriaLocal =
@@ -206,6 +221,8 @@ export type TipoEventoAuditoriaLocal =
   | "estoque_insuficiente_tentativa"
   | "estoque_ajuste_automatico"
   | "venda_bloqueada_estoque"
+  | "desconto_aplicado"
+  | "desconto_removido"
   | "caixa_aberto"
   | "caixa_movimento"
   | "caixa_estorno"

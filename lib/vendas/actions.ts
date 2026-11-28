@@ -6,6 +6,7 @@ import { processarVendaRecebida } from "@/services/vendas-sincronizadas.service"
 import { gerarUuid } from "@/lib/utils/uuid";
 import { validarVenda } from "@/lib/vendas/validacao";
 import { ItemCarrinho } from "@/lib/vendas/carrinho";
+import type { DescontoInformado } from "@/lib/vendas/desconto";
 import { FormaPagamento } from "@/types/venda";
 import { validarPinAction } from "@/lib/auth/actions";
 import { possuiPermissao } from "@/lib/auth/permissoes";
@@ -21,7 +22,8 @@ export async function finalizarVendaAction(
   itens: ItemCarrinho[],
   formaPagamento: FormaPagamento,
   pin: string,
-  caixaId: string
+  caixaId: string,
+  descontoVenda?: DescontoInformado | null
 ): Promise<ResultadoFinalizarVenda> {
   const acesso = await verificarAcesso();
   if (!acesso.ok) return { sucesso: false, erroGeral: acesso.erro };
@@ -55,7 +57,8 @@ export async function finalizarVendaAction(
         dispositivo,
         caixa_id: caixaId,
         origem: "online",
-        itens: itens.map((i) => ({ produto_id: i.produto_id, quantidade: i.quantidade, preco_unitario: i.preco_unitario })),
+        desconto_venda: descontoVenda ?? null,
+        itens: itens.map((i) => ({ produto_id: i.produto_id, quantidade: i.quantidade, preco_unitario: i.preco_unitario, desconto: i.desconto ?? null })),
       },
       acesso.sessao.usuario.id
     );

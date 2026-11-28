@@ -11,6 +11,7 @@ import {
   type ReferenciaVenda,
   type VendaRecebida,
 } from "@/lib/vendas/validacao-sincronizacao";
+import { calcularVenda, paraCentavos, paraMilesimos } from "@/lib/vendas/desconto";
 import type { Cargo } from "@/types/funcionario";
 import { CaixaError } from "./caixa.service";
 
@@ -31,12 +32,21 @@ export type ResultadoProcessamentoVenda =
   /** O caixa da venda ainda não chegou ao servidor (abertura offline não sincronizada): tentar de novo depois. */
   | { status: "aguardando_caixa" };
 
+/** Só `{ tipo, valor }` com tipos primitivos: nada além disso entra na retenção. */
+function descontoLimpo(d: unknown): { tipo: string; valor: number } | null {
+  if (typeof d !== "object" || d === null) return null;
+  const { tipo, valor } = d as Record<string, unknown>;
+  return typeof tipo === "string" && typeof valor === "number" ? { tipo: tipo.slice(0, 12), valor } : null;
+}
+
 function payloadLimpo(p: VendaRecebida) {
   // Só os campos conhecidos (e o que será gravado), para a revisão não carregar lixo arbitrário.
   return {
     funcionario_id: p.funcionario_id,
     forma_pagamento: p.forma_pagamento,
     total: p.total ?? null,
+    desconto_modo: p.desconto_modo === "ITEM" || p.desconto_modo === "SALE" || p.desconto_modo === "NONE" ? p.desconto_modo : null,
+    desconto_venda: descontoLimpo(p.desconto_venda),
     dispositivo: typeof p.dispositivo === "string" ? p.dispositivo.slice(0, 300) : null,
     terminal: typeof p.terminal === "string" ? p.terminal.slice(0, 40) : null,
     cliente_id: p.cliente_id ?? null,
@@ -49,6 +59,7 @@ function payloadLimpo(p: VendaRecebida) {
           produto_id: i?.produto_id,
           quantidade: i?.quantidade,
           preco_unitario: i?.preco_unitario,
+          desconto: descontoLimpo(i?.desconto),
         }))
       : [],
   };
@@ -125,9 +136,10 @@ function dadosParaGravar(id: string, venda: VendaRecebida, usuarioId: string | n
     cliente_id: venda.cliente_id,
     caixa_id: venda.caixa_id ?? null,
     pagamentos: venda.pagamentos,
+    desconto_venda: venda.desconto_venda ?? null,
     ocorrido_em: venda.criado_em ?? null,
     origem: venda.origem === "offline" ? ("offline" as const) : ("online" as const),
-    itens: venda.itens.map((i) => ({ produto_id: i.produto_id, nome: "", quantidade: i.quantidade, preco_unitario: i.preco_unitario })),
+    itens: venda.itens.map((i) => ({ produto_id: i.produto_id, nome: "", quantidade: i.quantidade, preco_unitario: i.preco_unitario, desconto: i.desconto ?? null })),
   };
 }
 
@@ -190,7 +202,10 @@ export interface VendaEmRevisao {
   criada_em: string;
   decidida_em: string | null;
   observacao: string | null;
-  itens: { produto_nome: string; quantidade: number; preco_informado: number; preco_cadastrado: number | null }[];
+  itens: { produto_nome: string; quantidade: number; preco_informado: number; preco_cadastrado: number | null; desconto_unitario: number }[];
+  /** Descontos informados (já recalculados em centavos inteiros). */
+  desconto_modo: "NONE" | "ITEM" | "SALE";
+  desconto_total: number;
 }
 
 export async function listarVendasEmRevisao(status: "pendente" | "aprovada" | "rejeitada" = "pendente"): Promise<VendaEmRevisao[]> {
@@ -214,13 +229,18 @@ export async function listarVendasEmRevisao(status: "pendente" | "aprovada" | "r
 
     return linhas.map((l, idx): VendaEmRevisao => {
       const p = payloads[idx];
-      const itens = (p.itens ?? []).map((i) => {
+      const calculo = calcularVenda(
+        (p.itens ?? []).filter((i) => paraCentavos(i?.preco_unitario) !== null && paraMilesimos(i?.quantidade) !== null),
+        p.desconto_venda
+      );
+      const itens = (p.itens ?? []).map((i, n) => {
         const produto = mapaProdutos.get(i.produto_id);
         return {
           produto_nome: produto?.nome ?? "(produto desconhecido)",
           quantidade: Number(i.quantidade),
           preco_informado: Number(i.preco_unitario),
           preco_cadastrado: produto ? produto.preco_venda.toNumber() : null,
+          desconto_unitario: (calculo.linhas[n]?.desconto_unitario_centavos ?? 0) / 100,
         };
       });
       return {
@@ -231,7 +251,9 @@ export async function listarVendasEmRevisao(status: "pendente" | "aprovada" | "r
         enviada_por: l.usuario ? `${l.usuario.nome} (${l.usuario.email})` : null,
         funcionario_nome: mapaFuncionarios.get(p.funcionario_id) ?? null,
         forma_pagamento: String(p.forma_pagamento),
-        total_informado: itens.reduce((s, i) => s + i.preco_informado * i.quantidade, 0),
+        total_informado: calculo.total_centavos / 100,
+        desconto_modo: calculo.modo,
+        desconto_total: calculo.desconto_total_centavos / 100,
         criada_em: l.created_at.toISOString(),
         decidida_em: l.decidido_em?.toISOString() ?? null,
         observacao: l.observacao,

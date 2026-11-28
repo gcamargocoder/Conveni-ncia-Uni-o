@@ -43,7 +43,7 @@ mas sem elas, uma conveniência real não consegue operar o dia inteiro:
 
 ## Versão 1.1
 
-- Desconto autorizado (percentual/valor, com motivo e limite por cargo)
+- Desconto com motivo obrigatório e limite por cargo (o desconto básico por produto/no total já existe: `DESCONTOS_PDV.md`)
 - Devolução de produto (parcial, posterior à venda)
 - Modo de contagem de inventário (conferência em massa, sistema calcula
   os ajustes sozinho em vez de lançamento manual produto a produto)

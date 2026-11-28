@@ -19,6 +19,14 @@ export const rotuloTerminal = (id: string | null, papel: string | null): string 
 
 const rotuloForma = (forma: string): string => (forma === "misto" ? "Pagamento dividido" : (ROTULO_FORMA as Record<string, string>)[forma] ?? forma);
 const numeroVenda = (id: string) => id.slice(0, 8).toUpperCase();
+export const rotuloDesconto = (v: VendaDetalhada): string =>
+  v.desconto_modo === "ITEM"
+    ? "Por produto"
+    : v.desconto_modo === "SALE"
+      ? v.desconto_tipo === "percentual" && v.desconto_informado != null
+        ? `No total (${String(v.desconto_informado).replace(".", ",")}%)`
+        : "No total"
+      : "Sem desconto";
 const situacao = (v: VendaDetalhada) => (v.cancelada ? "Cancelada" : "Válida");
 
 export interface DadosPlanilha {
@@ -60,6 +68,9 @@ export function abaVendas(d: DadosPlanilha): Planilha {
       { titulo: "Forma de pagamento", largura: 22 },
       { titulo: "Detalhamento do pagamento", largura: 44 },
       { titulo: "Situação", largura: 12 },
+      { titulo: "Subtotal (sem desconto)", largura: 20 },
+      { titulo: "Desconto", largura: 14 },
+      { titulo: "Tipo de desconto", largura: 24 },
     ],
     linhas: d.vendas.map((v): Celula[] => [
       formatarData(v.created_at),
@@ -74,6 +85,10 @@ export function abaVendas(d: DadosPlanilha): Planilha {
       v.pagamentos.map((p) => `${rotuloForma(p.forma)}: R$ ${(p.valor_centavos / 100).toFixed(2).replace(".", ",")}`).join(" + ") +
         (v.pagamento_inferido ? " (sem lançamento de caixa)" : ""),
       situacao(v),
+      // Colunas de desconto no FIM: as posições anteriores não mudam. "Total" já é o valor final com desconto.
+      { centavos: v.subtotal_centavos },
+      { centavos: v.desconto_centavos },
+      rotuloDesconto(v),
     ]),
   };
 }
@@ -90,6 +105,8 @@ export function abaItens(d: DadosPlanilha): Planilha {
       { titulo: "Preço unitário", largura: 14 },
       { titulo: "Subtotal", largura: 14 },
       { titulo: "Situação", largura: 12 },
+      { titulo: "Preço original (un.)", largura: 18 },
+      { titulo: "Desconto no produto (un.)", largura: 22 },
     ],
     linhas: d.vendas.flatMap((v) =>
       v.itens.map((i): Celula[] => [
@@ -101,6 +118,8 @@ export function abaItens(d: DadosPlanilha): Planilha {
         { centavos: Math.round(i.preco_unitario * 100) },
         { centavos: i.subtotal_centavos },
         situacao(v),
+        { centavos: Math.round(i.preco_original * 100) },
+        { centavos: i.desconto_unitario_centavos },
       ])
     ),
   };
@@ -136,6 +155,9 @@ export function totaisConferencia(vendas: VendaDetalhada[], forma: FormaCaixa | 
     quantidadeCanceladas: vendas.length - validas.length,
     totalVendasCentavos,
     totalCanceladasCentavos: vendas.filter((v) => v.cancelada).reduce((s, v) => s + v.total_centavos, 0),
+    // Cada desconto entra UMA vez, na sua modalidade (nunca somado nas duas).
+    descontosPorProdutoCentavos: validas.filter((v) => v.desconto_modo === "ITEM").reduce((s, v) => s + v.desconto_centavos, 0),
+    descontosNoTotalCentavos: validas.filter((v) => v.desconto_modo === "SALE").reduce((s, v) => s + v.desconto_centavos, 0),
     porForma,
     totalPagamentosCentavos,
     /** Sem filtro de forma, vendas e pagamentos têm de fechar; com filtro, só as partes da forma entram. */
@@ -150,7 +172,9 @@ export function abaResumo(d: DadosPlanilha): Planilha {
     ["Gerado em (horário da loja)", formatarDataHoraComSegundos(d.geradoEm), null],
     ["", null, null],
     ["Vendas válidas (quantidade)", { inteiro: t.quantidadeValidas }, null],
-    ["Vendas válidas (total)", { centavos: t.totalVendasCentavos }, null],
+    ["Vendas válidas (total)", { centavos: t.totalVendasCentavos }, "já com os descontos"],
+    ["Descontos por produto", { centavos: t.descontosPorProdutoCentavos }, "vendas válidas"],
+    ["Descontos no total da venda", { centavos: t.descontosNoTotalCentavos }, "vendas válidas"],
     ["Vendas canceladas (quantidade)", { inteiro: t.quantidadeCanceladas }, "não entram nos totais"],
     ["Vendas canceladas (valor)", { centavos: t.totalCanceladasCentavos }, null],
     ["", null, null],

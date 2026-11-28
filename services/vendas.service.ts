@@ -4,7 +4,7 @@ import { executar } from "./prisma/query-helpers";
 import { ItemCarrinho } from "@/lib/vendas/carrinho";
 import { FormaPagamento } from "@/types/venda";
 import { gerarUuid } from "@/lib/utils/uuid";
-import { totalEmCentavos } from "@/lib/vendas/validacao-sincronizacao";
+import { calcularVenda, type DescontoInformado } from "@/lib/vendas/desconto";
 import { CaixaError, lancarVendaNoCaixa, type Autoria } from "./caixa.service";
 import type { PagamentoVenda } from "@/lib/caixa/validacao";
 import { horarioDaVenda, ocorridoEmParaGravar } from "@/lib/vendas/horario";
@@ -15,7 +15,10 @@ export interface DadosVenda {
   /** Login autenticado responsável pelo registro (≠ funcionário selecionado no PDV). */
   usuario_id?: string | null;
   forma_pagamento: FormaPagamento | "misto";
+  /** Preço de cada item = ORIGINAL; o desconto por produto vem em `itens[].desconto`. */
   itens: ItemCarrinho[];
+  /** Desconto no total da venda. Excludente com `itens[].desconto` (recusado se vierem os dois). */
+  desconto_venda?: DescontoInformado | null;
   dispositivo?: string;
   cliente_id?: string | null;
   /** Caixa (terminal) em que a venda foi feita. Ausente só em vendas legadas aprovadas pelo administrador. */
@@ -45,10 +48,15 @@ export async function gravarVendaNaTransacao(tx: ClienteTransacao, dados: DadosV
   const id = dados.id ?? gerarUuid();
   const clienteId = dados.cliente_id ?? null;
   const dispositivo = dados.dispositivo ?? null;
-  // Centavos inteiros: sem erro de ponto flutuante no total gravado.
-  const total = totalEmCentavos(dados.itens) / 100;
-
-  const totalCentavos = totalEmCentavos(dados.itens);
+  // Centavos inteiros: sem erro de ponto flutuante no total gravado. O servidor RECALCULA descontos e total a partir
+  // dos preços e quantidades recebidos; nunca grava um total vindo do navegador. Última barreira da exclusividade:
+  // desconto por produto + desconto no total na mesma venda é recusado aqui, mesmo que alguém chame este método direto.
+  const calculo = calcularVenda(dados.itens, dados.desconto_venda);
+  if (calculo.erros.length > 0) {
+    throw new Error(`Erro ao registrar venda: ${calculo.erros[0].mensagem}`);
+  }
+  const totalCentavos = calculo.total_centavos;
+  const total = totalCentavos / 100;
   const pagamentos: PagamentoVenda[] =
     dados.pagamentos && dados.pagamentos.length > 0
       ? dados.pagamentos
@@ -74,6 +82,11 @@ export async function gravarVendaNaTransacao(tx: ClienteTransacao, dados: DadosV
       cliente_id: clienteId,
       forma_pagamento: formaVenda,
       total,
+      desconto: calculo.modo === "NONE" ? null : calculo.desconto_total_centavos / 100,
+      desconto_modo: calculo.modo,
+      desconto_tipo: calculo.modo === "SALE" ? calculo.desconto_venda_informado?.tipo ?? null : null,
+      desconto_informado: calculo.modo === "SALE" ? calculo.desconto_venda_informado?.valor ?? null : null,
+      subtotal: calculo.subtotal_centavos / 100,
       dispositivo,
       // created_at fica com o padrão do banco: o horário em que o SERVIDOR gravou. O relógio do dispositivo nunca o substitui;
       // ele vai para ocorrido_em (só se for uma data válida e dentro da tolerância; a janela de 48 h e a abertura do caixa
@@ -83,12 +96,20 @@ export async function gravarVendaNaTransacao(tx: ClienteTransacao, dados: DadosV
   });
 
   await tx.itemVenda.createMany({
-    data: dados.itens.map((i) => ({
-      venda_id: id,
-      produto_id: i.produto_id,
-      quantidade: i.quantidade,
-      preco_unitario: i.preco_unitario,
-    })),
+    // preco_unitario = preço COBRADO (com o desconto do produto); preco_original guarda o preço de cadastro (snapshot).
+    data: dados.itens.map((i, idx) => {
+      const l = calculo.linhas[idx];
+      return {
+        venda_id: id,
+        produto_id: i.produto_id,
+        quantidade: i.quantidade,
+        preco_unitario: l.preco_final_centavos / 100,
+        preco_original: l.preco_original_centavos / 100,
+        desconto_unitario: l.desconto_unitario_centavos / 100,
+        desconto_tipo: l.informado?.tipo ?? null,
+        desconto_informado: l.informado?.valor ?? null,
+      };
+    }),
   });
 
   await tx.movimentacaoEstoque.updateMany({ where: { venda_id: id }, data: { dispositivo } });
@@ -156,7 +177,12 @@ export async function registrarVenda(dados: DadosVenda): Promise<ResultadoRegist
 export interface ItemVendaDetalhado {
   produto_nome: string;
   quantidade: number;
+  /** Preço COBRADO por unidade (já com o desconto do produto). */
   preco_unitario: number;
+  /** Preço de cadastro no momento da venda; ausente em itens sem desconto/antigos (vale preco_unitario). */
+  preco_original?: number | null;
+  /** Desconto por unidade, em reais (0 = sem desconto). */
+  desconto_unitario?: number;
 }
 
 export interface VendaCompleta {
@@ -171,7 +197,15 @@ export interface VendaCompleta {
   funcionario_nome: string;
   cliente_nome?: string | null;
   cliente_telefone?: string | null;
+  /** Desconto efetivo total em reais (qualquer modalidade). */
   desconto?: number | null;
+  /** NONE | ITEM | SALE. Ausente = venda antiga (sem desconto). */
+  desconto_modo?: "NONE" | "ITEM" | "SALE";
+  desconto_tipo?: "valor" | "percentual" | null;
+  /** Só SALE: o que o operador digitou (reais ou %). */
+  desconto_informado?: number | null;
+  /** Soma dos itens sem desconto; ausente em vendas antigas. */
+  subtotal?: number | null;
   valor_recebido?: number | null;
   troco?: number | null;
   /** Pagamento dividido: cada forma e seu valor em reais (apenas para exibição do recibo). */
@@ -193,9 +227,14 @@ export async function buscarVendaCompleta(vendaId: string): Promise<VendaComplet
             total: true,
             forma_pagamento: true,
             cancelada: true,
+            desconto: true,
+            desconto_modo: true,
+            desconto_tipo: true,
+            desconto_informado: true,
+            subtotal: true,
             funcionario: { select: { nome: true } },
             cliente: { select: { nome: true, telefone: true } },
-            itens: { select: { quantidade: true, preco_unitario: true, produto: { select: { nome: true } } } },
+            itens: { select: { quantidade: true, preco_unitario: true, preco_original: true, desconto_unitario: true, produto: { select: { nome: true } } } },
           },
         }),
       "Erro ao buscar venda"
@@ -206,13 +245,16 @@ export async function buscarVendaCompleta(vendaId: string): Promise<VendaComplet
 
   if (!venda) return null;
 
-  const { funcionario, cliente, itens, ocorrido_em, ...dadosVenda } = venda;
+  const { funcionario, cliente, itens, ocorrido_em, desconto, desconto_informado, subtotal, ...dadosVenda } = venda;
 
   return {
     ...dadosVenda,
     // O recibo mostra QUANDO A VENDA ACONTECEU (ocorrido_em; venda antiga: created_at) e guarda à parte quando o servidor a recebeu.
     created_at: horarioDaVenda({ created_at: dadosVenda.created_at, ocorrido_em }).toISOString(),
     recebido_em: new Date(dadosVenda.created_at).toISOString(),
+    desconto: desconto === null || desconto === undefined ? null : Number(desconto),
+    desconto_informado: desconto_informado === null || desconto_informado === undefined ? null : Number(desconto_informado),
+    subtotal: subtotal === null || subtotal === undefined ? null : Number(subtotal),
     funcionario_nome: funcionario?.nome ?? "—",
     cliente_nome: cliente?.nome ?? null,
     cliente_telefone: cliente?.telefone ?? null,
@@ -220,6 +262,8 @@ export async function buscarVendaCompleta(vendaId: string): Promise<VendaComplet
       produto_nome: i.produto?.nome ?? "Produto removido",
       quantidade: i.quantidade,
       preco_unitario: i.preco_unitario,
+      preco_original: i.preco_original == null ? null : Number(i.preco_original),
+      desconto_unitario: Number(i.desconto_unitario ?? 0),
     })),
   };
 }

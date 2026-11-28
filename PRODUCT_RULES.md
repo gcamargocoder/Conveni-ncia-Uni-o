@@ -39,8 +39,10 @@ perdida (carrinho não é preservado localmente). Ver seção "Conectividade".
   **Não confundir** com o botão "Cancelar venda" adicionado na Fase 3 do
   Offline First — esse cancela o **carrinho em andamento**, antes de
   finalizar, e já existe.
-- ❌ **Não implementado.** Desconto autorizado (percentual ou valor, com
-  motivo e autorização de cargo superior).
+- ✅ **Descontos no PDV** (por produto OU no total — nunca os dois; ver `DESCONTOS_PDV.md`).
+  Quem aplica é o funcionário identificado pelo PIN da venda, com a permissão `pdv.vender`.
+- ❌ **Não implementado.** Desconto com **motivo obrigatório, limite por cargo ou autorização de
+  cargo superior** (hoje o desconto só é limitado pelo preço do produto / subtotal da venda).
 - ❌ **Não implementado.** Devolução de produto (parcial, posterior à
   venda, distinta de cancelamento).
 - ❌ **Não implementado.** Numeração sequencial de cupom por

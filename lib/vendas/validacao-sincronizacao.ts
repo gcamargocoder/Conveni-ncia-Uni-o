@@ -3,6 +3,9 @@ import type { Cargo } from "@/types/funcionario";
 import type { FormaPagamento } from "@/types/venda";
 import { validarPagamentosVenda, uuidOk, type PagamentoVenda } from "@/lib/caixa/validacao";
 import { avaliarHorarioDaVenda } from "@/lib/vendas/horario";
+import { calcularVenda, paraCentavos, paraMilesimos, MAX_VALOR_CENTAVOS, type DescontoInformado, type ModoDesconto } from "@/lib/vendas/desconto";
+
+export { paraCentavos, paraMilesimos, MAX_VALOR_CENTAVOS };
 
 /**
  * Regras do servidor para uma venda que chega da fila offline (ou do PDV online).
@@ -32,7 +35,10 @@ export interface MotivoRevisao {
 export interface ItemRecebido {
   produto_id: string;
   quantidade: number;
+  /** Preço ORIGINAL (conferido contra o cadastro). O desconto vem à parte, em `desconto`. */
   preco_unitario: number;
+  /** Desconto por produto (por unidade): `{ tipo: "valor" | "percentual", valor }`. */
+  desconto?: DescontoInformado | null;
 }
 
 export interface VendaRecebida {
@@ -46,7 +52,12 @@ export interface VendaRecebida {
   criado_em?: string;
   /** Se a venda foi feita sem conexão (informado pelo aparelho; serve à auditoria, não à autorização). */
   origem?: "online" | "offline";
+  /** Total FINAL (já com desconto); o servidor recalcula e compara. */
   total?: number;
+  /** Modalidade declarada pelo aparelho (auditoria): o servidor DERIVA a verdadeira e rejeita se divergir. */
+  desconto_modo?: ModoDesconto;
+  /** Desconto no total da venda (excludente com `itens[].desconto`). */
+  desconto_venda?: DescontoInformado | null;
   dispositivo?: string;
   terminal?: string;
   itens: ItemRecebido[];
@@ -57,26 +68,11 @@ export const FORMAS_PAGAMENTO: readonly (FormaPagamento | "misto")[] = ["dinheir
 export const MAX_ITENS_POR_VENDA = 500;
 /** Limites das colunas: quantidade Decimal(10,3), preço/total Decimal(10,2). */
 export const MAX_QUANTIDADE = 9_999_999;
-export const MAX_VALOR_CENTAVOS = 99_999_999_99;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export function uuidValido(valor: unknown): valor is string {
   return typeof valor === "string" && UUID.test(valor);
-}
-
-/** Converte para centavos inteiros; null se não for número finito com no máximo 2 casas. */
-export function paraCentavos(valor: unknown): number | null {
-  if (typeof valor !== "number" || !Number.isFinite(valor)) return null;
-  const c = Math.round(valor * 100);
-  return Math.abs(valor * 100 - c) < 1e-6 ? c : null;
-}
-
-/** Converte para milésimos inteiros; null se não for número finito com no máximo 3 casas. */
-export function paraMilesimos(valor: unknown): number | null {
-  if (typeof valor !== "number" || !Number.isFinite(valor)) return null;
-  const m = Math.round(valor * 1000);
-  return Math.abs(valor * 1000 - m) < 1e-6 ? m : null;
 }
 
 function bloqueante(codigo: string, mensagem: string, item?: number): MotivoRevisao {
@@ -122,7 +118,6 @@ export function validarEstruturaVenda(id: unknown, payload: unknown): MotivoRevi
     return motivos;
   }
 
-  let totalCentavos = 0;
   p.itens.forEach((bruto, i) => {
     const item = (bruto ?? {}) as Record<string, unknown>;
     if (!uuidValido(item.produto_id)) {
@@ -139,12 +134,23 @@ export function validarEstruturaVenda(id: unknown, payload: unknown): MotivoRevi
     const centavos = paraCentavos(item.preco_unitario);
     if (centavos === null || centavos < 0 || centavos > MAX_VALOR_CENTAVOS) {
       motivos.push(bloqueante("preco_invalido", "Preço unitário inválido.", i));
-    } else if (milesimos !== null && milesimos > 0) {
-      totalCentavos += Math.round((centavos * milesimos) / 1000);
     }
   });
 
-  if (totalCentavos > MAX_VALOR_CENTAVOS) motivos.push(bloqueante("total_excede_limite", "Total da venda acima do limite."));
+  // Descontos e total FINAL: calculados em centavos inteiros pela mesma função do PDV. Qualquer erro (desconto
+  // malformado, acima do preço/subtotal, as DUAS modalidades juntas, total zerado) é bloqueante: a venda não é gravada.
+  const estruturaItensOk = !motivos.some((m) => m.item !== undefined);
+  let totalCentavos = 0;
+  if (estruturaItensOk) {
+    const calculo = calcularVenda(p.itens as ItemRecebido[], p.desconto_venda as DescontoInformado | null | undefined);
+    totalCentavos = calculo.total_centavos;
+    for (const e of calculo.erros) {
+      motivos.push(bloqueante(e.codigo, e.mensagem, e.item));
+    }
+    if (p.desconto_modo !== undefined && p.desconto_modo !== null && p.desconto_modo !== calculo.modo) {
+      motivos.push(bloqueante("desconto_modo_incoerente", "A modalidade de desconto informada não confere com os descontos da venda."));
+    }
+  }
 
   if (p.pagamentos !== undefined && p.pagamentos !== null) {
     // Pagamento dividido: cada forma é validada e a soma tem de bater com o total dos itens.
@@ -187,11 +193,8 @@ export interface ReferenciaVenda {
 }
 
 /** Soma em centavos, como o servidor cobraria (assume estrutura já validada). */
-export function totalEmCentavos(itens: ItemRecebido[]): number {
-  return itens.reduce(
-    (soma, i) => soma + Math.round(((paraCentavos(i.preco_unitario) ?? 0) * (paraMilesimos(i.quantidade) ?? 0)) / 1000),
-    0
-  );
+export function totalEmCentavos(itens: ItemRecebido[], descontoVenda?: DescontoInformado | null): number {
+  return calcularVenda(itens, descontoVenda).total_centavos;
 }
 
 /** Confere uma venda de estrutura válida contra os dados confiáveis do banco. */
@@ -257,7 +260,7 @@ export function avaliarVendaContraReferencia(venda: VendaRecebida, ref: Referenc
     }
   });
 
-  if (venda.total !== undefined && paraCentavos(venda.total) !== totalEmCentavos(venda.itens)) {
+  if (venda.total !== undefined && paraCentavos(venda.total) !== totalEmCentavos(venda.itens, venda.desconto_venda)) {
     motivos.push(divergencia("total_incoerente", "O total informado não confere com a soma dos itens."));
   }
 
