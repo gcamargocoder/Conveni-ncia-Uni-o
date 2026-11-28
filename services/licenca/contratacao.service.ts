@@ -50,7 +50,9 @@ export async function contratarPlano(e: EntradaContratacao): Promise<ResultadoCo
   if (!documentoValido(documento)) throw new LicencaErro("CPF ou CNPJ inválido.", "DOCUMENTO_INVALIDO");
   if (e.email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e.email)) throw new LicencaErro("E-mail inválido.", "EMAIL_INVALIDO");
 
-  const primeiro = e.primeiroVencimento ?? somarDiasIso(hoje, DIAS_PRIMEIRO_VENCIMENTO_PADRAO);
+  // Recontratação (a organização já teve assinatura): o primeiro vencimento NÃO é escolhido pelo cliente — sempre o padrão.
+  const jaTeveAssinatura = (await prisma.assinatura.count({ where: { organizacao_id: e.organizacaoId } })) > 0;
+  const primeiro = jaTeveAssinatura ? somarDiasIso(hoje, DIAS_PRIMEIRO_VENCIMENTO_PADRAO) : (e.primeiroVencimento ?? somarDiasIso(hoje, DIAS_PRIMEIRO_VENCIMENTO_PADRAO));
   if (!ehDataIso(primeiro) || primeiro < hoje || diferencaDias(hoje, primeiro) > DIAS_MAX_PRIMEIRO_VENCIMENTO) {
     throw new LicencaErro(`O primeiro vencimento deve ser entre hoje e ${DIAS_MAX_PRIMEIRO_VENCIMENTO} dias.`, "VENCIMENTO_INVALIDO");
   }
@@ -66,6 +68,12 @@ export async function contratarPlano(e: EntradaContratacao): Promise<ResultadoCo
     if (!org) throw new LicencaErro("Organização não encontrada.", "ORGANIZACAO_INEXISTENTE");
     const vigente = await tx.assinatura.findFirst({ where: { organizacao_id: org.id, estado: { notIn: ["CANCELADA", "ENCERRADA"] } } });
     if (vigente) throw new LicencaErro("Já existe uma assinatura vigente. Use a renovação, se for o caso.", "JA_ASSINANTE");
+    // Dívida em aberto de assinatura anterior (inclusive cancelada/encerrada) não se apaga contratando de novo:
+    // cobranças vencidas e não pagas precisam ser quitadas (ou tratadas pela plataforma) antes de uma nova contratação.
+    const divida = await tx.cobranca.count({
+      where: { assinatura: { organizacao_id: org.id }, status: { in: ["PENDENTE", "RECUSADA", "ESTORNADA"] }, vencimento: { lt: paraDate(hoje) } },
+    });
+    if (divida > 0) throw new LicencaErro("Há cobrança vencida de uma assinatura anterior. Regularize-a antes de contratar novamente ou fale com o suporte.", "DEBITO_PENDENTE");
 
     await tx.organizacao.update({ where: { id: org.id }, data: { nome: e.nome.trim(), documento, email_cobranca: e.email?.trim() || null } });
     const assinatura = await tx.assinatura.create({ data: { organizacao_id: org.id, plano_id: plano.id, estado: "AGUARDANDO_PAGAMENTO" } });

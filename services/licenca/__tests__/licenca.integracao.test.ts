@@ -229,6 +229,29 @@ describe("contratação anual", () => {
   });
 });
 
+describe("recontratação não apaga dívida", () => {
+  it("assinatura cancelada com cobrança VENCIDA: nova contratação é recusada até regularizar; primeiro vencimento da recontratação é sempre o padrão", async () => {
+    const c = await contratar("MENSAL", "2026-03-04");
+    hoje("2026-03-20"); // 1ª parcela vencida há 16 dias (suspensa)
+    await persistirAvaliacao(c.assinaturaId, "SISTEMA");
+    await solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "cancelando para fugir da dívida", api });
+    expect((await prisma.assinatura.findUniqueOrThrow({ where: { id: c.assinaturaId } })).cancelamento_efetivo_em).not.toBeNull();
+    expect(await prisma.cobranca.count({ where: { assinatura_id: c.assinaturaId, status: "PENDENTE", vencimento: { lt: new Date("2026-03-20") } } })).toBe(1); // a vencida continua devendo
+    hoje("2026-03-21");
+    await persistirAvaliacao(c.assinaturaId, "SISTEMA");
+    expect(await estadoDaAssinatura(c.assinaturaId)).toBe("CANCELADA");
+    await expect(contratar("MENSAL")).rejects.toMatchObject({ codigo: "DEBITO_PENDENTE" });
+    expect(await prisma.assinatura.count()).toBe(1);
+
+    // quitada a dívida (webhook), pode recontratar — e o vencimento escolhido pelo cliente é ignorado (padrão = hoje + 3)
+    hoje("2026-03-22");
+    await pagar(c.subId, 1, "2026-03-04", VALOR_MENSAL / 100);
+    const nova = await contratar("MENSAL", "2026-04-20");
+    expect(nova.contrato.inicio.toISOString().slice(0, 10)).toBe("2026-03-25");
+    expect(await prisma.assinatura.count()).toBe(2);
+  });
+});
+
 describe("contratação mensal", () => {
   it("recorrência contínua: 1 cobrança inicial, sem prazo final, sem maxPayments no Asaas", async () => {
     const c = await contratar("MENSAL");

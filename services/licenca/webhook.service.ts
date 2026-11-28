@@ -19,7 +19,7 @@ export type RespostaWebhook =
   | { http: 500; erro: string }
   | { http: 503; erro: string };
 
-const LIMITE_CORPO = 1_000_000;
+export const LIMITE_CORPO = 1_000_000;
 
 function tokenConfere(recebido: string | null, esperado: string): boolean {
   if (!recebido) return false;
@@ -29,11 +29,20 @@ function tokenConfere(recebido: string | null, esperado: string): boolean {
   return timingSafeEqual(a, b);
 }
 
-export async function receberWebhook(tokenRecebido: string | null, corpoBruto: string): Promise<RespostaWebhook> {
+/**
+ * Autenticação ANTES de qualquer leitura do corpo: devolve a resposta de recusa, ou null se o token confere.
+ * Sem token configurado o endpoint não aceita NADA (fechado por padrão).
+ */
+export function autenticarWebhook(tokenRecebido: string | null): RespostaWebhook | null {
   const esperado = tokenDoWebhook();
-  // Sem token configurado o endpoint não aceita NADA (fechado por padrão).
   if (!esperado) return { http: 503, erro: "webhook não configurado" };
   if (!tokenConfere(tokenRecebido, esperado)) return { http: 401, erro: "não autorizado" };
+  return null;
+}
+
+export async function receberWebhook(tokenRecebido: string | null, corpoBruto: string): Promise<RespostaWebhook> {
+  const negado = autenticarWebhook(tokenRecebido);
+  if (negado) return negado;
   if (corpoBruto.length === 0 || corpoBruto.length > LIMITE_CORPO) return { http: 400, erro: "corpo inválido" };
 
   let json: unknown;

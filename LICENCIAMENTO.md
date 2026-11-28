@@ -83,6 +83,8 @@ Estados: `AGUARDANDO_PAGAMENTO`, `ATIVA`, `PROXIMA_DO_VENCIMENTO`, `PAGAMENTO_PE
 - Eventos que devem estar habilitados no webhook: `PAYMENT_CREATED`, `PAYMENT_UPDATED`, `PAYMENT_CONFIRMED`, `PAYMENT_RECEIVED`,
   `PAYMENT_OVERDUE`, `PAYMENT_REFUNDED`, `PAYMENT_CHARGEBACK_REQUESTED`, `PAYMENT_CREDIT_CARD_CAPTURE_REFUSED`, `PAYMENT_DELETED`,
   `PAYMENT_RESTORED`, `PAYMENT_RECEIVED_IN_CASH_UNDONE`, `SUBSCRIPTION_DELETED`, `SUBSCRIPTION_INACTIVATED` (`apiVersion` 3; recomendado `sendType: SEQUENTIALLY`).
+- **Endurecimento do endpoint:** o token é verificado **antes** de ler o corpo; o corpo é lido em fluxo com teto de 1 MB (por `Content-Length` e durante a leitura) e acima disso é recusado sem processar.
+- **Recontratação:** cobrança **vencida e não paga** de assinatura anterior (inclusive cancelada/encerrada) impede nova contratação (`DEBITO_PENDENTE`); cancelar não apaga a dívida. Em recontratação o primeiro vencimento é sempre o padrão (hoje + 3), nunca escolhido pelo cliente.
 - Notificações no Asaas são "pelo menos uma vez": o sistema também **concilia** (botão "Já paguei", antes de suspender e pela plataforma).
 - **Limitações conhecidas da documentação**: a doc não informa se `maxPayments` ou `endDate` prevalece quando ambos são enviados (enviamos os dois, coerentes);
   não consta busca de cliente por `externalReference` nem como evitar duplicidade em *timeout* na criação (a doc recomenda conferir no painel antes de repetir).
