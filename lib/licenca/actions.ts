@@ -41,7 +41,6 @@ export interface EntradaContratarAction {
   nome: string;
   documento: string;
   email?: string;
-  primeiroVencimento?: string;
   aceiteCondicoes: boolean;
 }
 
@@ -58,7 +57,6 @@ export async function contratarPlanoAction(entrada: EntradaContratarAction): Pro
       nome: String(entrada.nome ?? ""),
       documento: String(entrada.documento ?? ""),
       email: entrada.email ? String(entrada.email) : null,
-      primeiroVencimento: entrada.primeiroVencimento ? String(entrada.primeiroVencimento) : undefined,
       usuarioId: acesso.sessao.usuario.id,
       ip: await obterIp(),
     });

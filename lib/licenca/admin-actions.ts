@@ -15,6 +15,7 @@ import {
 } from "@/services/licenca/admin.service";
 import { aprovarCancelamento, LicencaErro } from "@/services/licenca/contratacao.service";
 import { prisma } from "@/services/prisma/client";
+import { rotuloDoPlano } from "@/lib/licenca/contrato";
 
 /**
  * Área do PROPRIETÁRIO DO SAAS (administrador da plataforma). Dupla barreira: papel `admin` (verificarAcesso) E e-mail
@@ -46,7 +47,7 @@ export async function listarPlataformaAction(): Promise<{ sucesso: boolean; erro
       listarHistoricoPlataforma(100),
       prisma.plano.findMany({ orderBy: { codigo: "asc" }, select: { codigo: true, nome: true, valor_centavos: true, adesao_centavos: true, dias_aviso_atraso: true, dias_suspensao: true, politica_validada: true } }),
     ]);
-    return { sucesso: true, assinaturas, eventos, historico, planos };
+    return { sucesso: true, assinaturas, eventos, historico, planos: planos.map((p) => ({ ...p, nome: rotuloDoPlano(p.codigo) })) };
   } catch (e) {
     return { sucesso: false, erro: erroSeguro(e, "listar") };
   }

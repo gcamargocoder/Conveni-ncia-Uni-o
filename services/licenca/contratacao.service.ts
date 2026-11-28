@@ -3,7 +3,8 @@ import { prisma } from "../prisma/client";
 import { hojeLocal } from "@/lib/utils/fuso";
 import { configAsaas } from "@/lib/licenca/config";
 import { documentoValido, somenteDigitos } from "@/lib/licenca/documento";
-import { ehDataIso, fimDoContratoAnual, gerarCronograma, MESES_CONTRATO_ANUAL, somarDiasIso, somarMeses, diferencaDias } from "@/lib/licenca/cronograma";
+import { ehDataIso, fimDoContratoAnual, gerarCronograma, MESES_CONTRATO_ANUAL, somarMeses, diferencaDias } from "@/lib/licenca/cronograma";
+import { prazoMinimoAte, prazoMinimoCumprido } from "@/lib/licenca/contrato";
 import { CONFIG_PADRAO } from "@/lib/licenca/politica";
 import { AsaasErro, criarAsaasApi, type AsaasApi } from "./asaas.client";
 import { conciliarAssinatura, cancelarRemoto } from "./conciliacao.service";
@@ -17,17 +18,12 @@ export class LicencaErro extends Error {
   }
 }
 
-const DIAS_PRIMEIRO_VENCIMENTO_PADRAO = 3;
-const DIAS_MAX_PRIMEIRO_VENCIMENTO = 30;
-
 export interface EntradaContratacao {
   organizacaoId: string;
   planoCodigo: "ANUAL" | "MENSAL";
   nome: string;
   documento: string;
   email?: string | null;
-  /** Dia (YYYY-MM-DD) da primeira cobrança. Padrão: hoje + 3 dias. */
-  primeiroVencimento?: string;
   usuarioId: string | null;
   ip: string | null;
   agora?: Date;
@@ -50,12 +46,9 @@ export async function contratarPlano(e: EntradaContratacao): Promise<ResultadoCo
   if (!documentoValido(documento)) throw new LicencaErro("CPF ou CNPJ inválido.", "DOCUMENTO_INVALIDO");
   if (e.email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e.email)) throw new LicencaErro("E-mail inválido.", "EMAIL_INVALIDO");
 
-  // Recontratação (a organização já teve assinatura): o primeiro vencimento NÃO é escolhido pelo cliente — sempre o padrão.
-  const jaTeveAssinatura = (await prisma.assinatura.count({ where: { organizacao_id: e.organizacaoId } })) > 0;
-  const primeiro = jaTeveAssinatura ? somarDiasIso(hoje, DIAS_PRIMEIRO_VENCIMENTO_PADRAO) : (e.primeiroVencimento ?? somarDiasIso(hoje, DIAS_PRIMEIRO_VENCIMENTO_PADRAO));
-  if (!ehDataIso(primeiro) || primeiro < hoje || diferencaDias(hoje, primeiro) > DIAS_MAX_PRIMEIRO_VENCIMENTO) {
-    throw new LicencaErro(`O primeiro vencimento deve ser entre hoje e ${DIAS_MAX_PRIMEIRO_VENCIMENTO} dias.`, "VENCIMENTO_INVALIDO");
-  }
+  // ÂNCORA = o dia civil (America/Sao_Paulo) em que o contrato é celebrado. A 1ª parcela vence NESSE dia e todas as demais
+  // são calculadas a partir dele. Não existe vencimento escolhido pelo cliente nem "hoje + N dias".
+  const primeiro = hoje;
 
   const plano = await prisma.plano.findUnique({ where: { codigo: e.planoCodigo } });
   if (!plano || !plano.ativo) throw new LicencaErro("Plano indisponível.", "PLANO_INDISPONIVEL");
@@ -85,7 +78,7 @@ export async function contratarPlano(e: EntradaContratacao): Promise<ResultadoCo
       origem: "CLIENTE",
       acao: "CONTRATAR",
       usuarioId: e.usuarioId,
-      motivo: `Plano ${plano.codigo}, ${valor} centavos/mês, primeiro vencimento ${primeiro}. Aceite das condições registrado.`,
+      motivo: `Plano ${plano.codigo}, ${valor} centavos/mês, contrato de ${MESES_CONTRATO_ANUAL} meses (mínimo), âncora e 1º vencimento em ${primeiro}. Aceite das condições registrado.`,
     });
     return { assinaturaId: assinatura.id, contratoId: contrato.id };
   });
@@ -191,7 +184,9 @@ export async function renovarContrato(p: { assinaturaId: string; usuarioId: stri
 
     const plano = assinatura.plano;
     if (!plano.ativo || plano.valor_centavos === null) throw new LicencaErro("O valor do plano anual ainda não foi definido. Fale com o suporte.", "PRECO_NAO_DEFINIDO");
-    const inicio = fim > hoje ? fim : somarDiasIso(hoje, DIAS_PRIMEIRO_VENCIMENTO_PADRAO);
+    // Renovação antes do fim: o novo contrato começa no fim do atual (continuidade; o dia de vencimento segue o mesmo).
+    // Contrato já terminado: é uma nova contratação, celebrada hoje (a 1ª parcela vence hoje, como em toda contratação).
+    const inicio = fim > hoje ? fim : hoje;
     const contrato = await criarContratoComCobrancas(tx, { assinaturaId: assinatura.id, ciclo: ultimo.ciclo_numero + 1, plano, valor: plano.valor_centavos, inicio, agora, usuarioId: p.usuarioId, ip: p.ip });
     await registrarHistorico(tx, {
       assinaturaId: assinatura.id,
@@ -237,6 +232,15 @@ export async function solicitarCancelamento(p: { assinaturaId: string; usuarioId
     const contrato = a.contratos[0];
     const anual = contrato?.tipo === "ANUAL";
 
+    // Plano B (recorrência contínua): NÃO se cancela antes de cumprir os 12 meses iniciais. A regra vale aqui, no servidor,
+    // para qualquer chamada (tela, Server Action direta): a interface apenas a espelha.
+    if (!anual && !prazoMinimoCumprido(iso(contrato.inicio), hoje)) {
+      throw new LicencaErro(
+        `O prazo mínimo de ${MESES_CONTRATO_ANUAL} meses termina em ${prazoMinimoAte(iso(contrato.inicio))}. O cancelamento da recorrência só é possível a partir dessa data.`,
+        "PRAZO_MINIMO"
+      );
+    }
+
     if (anual) {
       await tx.assinatura.update({ where: { id: a.id }, data: { cancelamento_pedido_em: agora, cancelamento_motivo: motivo } });
       await registrarHistorico(tx, { assinaturaId: a.id, organizacaoId: a.organizacao_id, tipo: "ACAO", origem: "CLIENTE", acao: "CANCELAMENTO_SOLICITADO", usuarioId: p.usuarioId, motivo });
@@ -252,8 +256,10 @@ export async function solicitarCancelamento(p: { assinaturaId: string; usuarioId
     const efetivo = fimPago > hoje ? fimPago : hoje;
     await tx.assinatura.update({ where: { id: a.id }, data: { cancelamento_pedido_em: agora, cancelamento_motivo: motivo, cancelamento_efetivo_em: paraDate(efetivo) } });
     await tx.contrato.update({ where: { id: contrato.id }, data: { status: "CANCELADO" } });
-    await tx.cobranca.updateMany({ where: { contrato_id: contrato.id, status: { in: ["PENDENTE", "RECUSADA"] }, vencimento: { gt: paraDate(hoje) } }, data: { status: "CANCELADA" } });
-    await registrarHistorico(tx, { assinaturaId: a.id, organizacaoId: a.organizacao_id, tipo: "ACAO", origem: "CLIENTE", acao: "CANCELAR", usuarioId: p.usuarioId, motivo, detalhes: { efetivoEm: efetivo } });
+    // Só as cobranças FUTURAS (a partir do fim do período já pago) são canceladas. Parcelas pagas, vencidas (dívida) e todo o
+    // histórico permanecem intactos: nada é apagado, nenhum pagamento confirmado é alterado.
+    await tx.cobranca.updateMany({ where: { contrato_id: contrato.id, status: { in: ["PENDENTE", "RECUSADA"] }, vencimento: { gte: paraDate(efetivo) } }, data: { status: "CANCELADA" } });
+    await registrarHistorico(tx, { assinaturaId: a.id, organizacaoId: a.organizacao_id, tipo: "ACAO", origem: "CLIENTE", acao: "CANCELAR", usuarioId: p.usuarioId, motivo, detalhes: { efetivoEm: efetivo, prazoMinimoAte: prazoMinimoAte(iso(contrato.inicio)) } });
     await criarNotificacoes(tx, { assinatura: a }, [
       { tipo: "CANCELAMENTO", chave: `canc:${a.id}`, severidade: "INFO", titulo: "Assinatura cancelada", mensagem: `Não haverá novas cobranças. O acesso segue até ${efetivo}. Seus dados ficam preservados.` },
     ]);

@@ -2,6 +2,7 @@ import { prisma } from "../prisma/client";
 import { licenciamentoAtivo, configAsaas } from "@/lib/licenca/config";
 import { diferencaDias } from "@/lib/licenca/cronograma";
 import { CONFIG_PADRAO } from "@/lib/licenca/politica";
+import { prazoMinimoAte, prazoMinimoCumprido, ROTULO_PLANO, rotuloDoPlano } from "@/lib/licenca/contrato";
 import { avaliarOrganizacao, organizacaoDaInstalacao } from "./avaliacao.service";
 import { iso } from "./nucleo";
 
@@ -10,6 +11,7 @@ import { iso } from "./nucleo";
 export interface PlanoPainel {
   codigo: "ANUAL" | "MENSAL";
   nome: string;
+  descricao: string;
   valorCentavos: number | null;
   adesaoCentavos: number | null;
   mesesContrato: number | null;
@@ -49,6 +51,12 @@ export interface PainelAssinatura {
     planoCodigo: string;
     planoNome: string;
     tipo: "ANUAL" | "MENSAL";
+    /** true = Plano B (recorrência contínua depois dos 12 meses iniciais). */
+    recorrente: boolean;
+    /** Fim do prazo mínimo de 12 meses (âncora + 12 meses). */
+    prazoMinimoAte: string;
+    /** O cliente pode cancelar agora? (Plano B só depois do prazo mínimo; Plano A só gera pedido analisado.) */
+    podeCancelar: boolean;
     valorMensalCentavos: number;
     estado: string;
     acesso: string;
@@ -81,10 +89,11 @@ export async function obterPainel(): Promise<PainelAssinatura> {
   const planosDb = await prisma.plano.findMany({ orderBy: { codigo: "asc" } });
   const planos: PlanoPainel[] = planosDb.map((p) => ({
     codigo: p.codigo as "ANUAL" | "MENSAL",
-    nome: p.nome,
+    nome: rotuloDoPlano(p.codigo),
+    descricao: ROTULO_PLANO[p.codigo as "ANUAL" | "MENSAL"]?.descricao ?? "",
     valorCentavos: p.valor_centavos,
     adesaoCentavos: p.adesao_centavos,
-    mesesContrato: p.meses_contrato,
+    mesesContrato: 12, // os DOIS planos têm contrato inicial de 12 meses
     disponivel: p.ativo && p.valor_centavos !== null,
   }));
   const base: PainelAssinatura = {
@@ -130,8 +139,11 @@ export async function obterPainel(): Promise<PainelAssinatura> {
   base.assinatura = {
     id: ctx.assinatura.id,
     planoCodigo: ctx.plano.codigo,
-    planoNome: ctx.plano.nome,
+    planoNome: rotuloDoPlano(ctx.plano.codigo),
     tipo: contrato.tipo as "ANUAL" | "MENSAL",
+    recorrente: contrato.tipo === "MENSAL",
+    prazoMinimoAte: prazoMinimoAte(iso(contrato.inicio)),
+    podeCancelar: contrato.tipo === "ANUAL" || prazoMinimoCumprido(iso(contrato.inicio), hoje),
     valorMensalCentavos: contrato.valor_mensal_centavos,
     estado: r.estado,
     acesso: r.acesso,

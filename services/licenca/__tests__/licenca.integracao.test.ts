@@ -35,7 +35,8 @@ import { conciliarAssinatura } from "../conciliacao.service";
 import { aplicarOverrideManual, definirPlano, listarAssinaturasPlataforma, reprocessarEvento, removerOverrideManual } from "../admin.service";
 import { persistirAvaliacao } from "../nucleo";
 import { obterPainel } from "../painel.service";
-import { somarMeses } from "@/lib/licenca/cronograma";
+import { fimDoContratoAnual, gerarCronograma, somarMeses } from "@/lib/licenca/cronograma";
+import { prazoMinimoAte } from "@/lib/licenca/contrato";
 import { sincronizarVendaAction } from "@/lib/offline-sync/sincronizar-venda-action";
 import { finalizarVendaAction } from "@/lib/vendas/actions";
 import { criarProdutoAction } from "@/lib/produtos/actions";
@@ -111,8 +112,10 @@ async function entrarComo(email: string) {
 
 let api: FakeAsaas;
 
-async function contratar(plano: "ANUAL" | "MENSAL" = "ANUAL", primeiroVencimento?: string) {
-  const r = await contratarPlano({ organizacaoId: ids.org, planoCodigo: plano, nome: "Conveniência União", documento: DOC, email: "loja@exemplo.com", primeiroVencimento, usuarioId: ids.usuarioAdmin, ip: "10.0.0.1", api });
+/** Contrata NO DIA informado (o relógio vai para esse dia): a data da contratação é a âncora e a 1ª parcela vence nela. */
+async function contratar(plano: "ANUAL" | "MENSAL" = "ANUAL", diaDaContratacao?: string) {
+  if (diaDaContratacao) hoje(diaDaContratacao);
+  const r = await contratarPlano({ organizacaoId: ids.org, planoCodigo: plano, nome: "Conveniência União", documento: DOC, email: "loja@exemplo.com", usuarioId: ids.usuarioAdmin, ip: "10.0.0.1", api });
   const contrato = await prisma.contrato.findUniqueOrThrow({ where: { id: r.contratoId } });
   return { ...r, subId: contrato.asaas_subscription_id!, contrato };
 }
@@ -163,22 +166,22 @@ describe("contratação anual", () => {
     const c = await contratar("ANUAL");
     expect(c.integracao).toBe("OK");
     const a = await prisma.assinatura.findUniqueOrThrow({ where: { id: c.assinaturaId } });
-    expect(a.estado).toBe("AGUARDANDO_PAGAMENTO");
+    expect(a.estado).toBe("PAGAMENTO_PENDENTE"); // a 1ª parcela vence no próprio dia da contratação
     expect(a.asaas_customer_id).toBe("cus_1");
 
     expect(c.contrato).toMatchObject({ tipo: "ANUAL", parcelas_previstas: 12, valor_mensal_centavos: VALOR_ANUAL, ciclo_numero: 1, aceite_usuario_id: ids.usuarioAdmin });
     const inicio = c.contrato.inicio.toISOString().slice(0, 10);
-    expect(inicio).toBe("2026-03-04"); // hoje + 3 dias (padrão)
+    expect(inicio).toBe("2026-03-01"); // a âncora é o DIA DA CONTRATAÇÃO (sem "hoje + 3 dias")
     expect(c.contrato.fim!.toISOString().slice(0, 10)).toBe(somarMeses(inicio, 12));
 
     const cobs = await prisma.cobranca.findMany({ where: { contrato_id: c.contratoId }, orderBy: { numero_parcela: "asc" } });
     expect(cobs).toHaveLength(12);
-    expect(cobs[0].vencimento.toISOString().slice(0, 10)).toBe("2026-03-04");
-    expect(cobs[11].vencimento.toISOString().slice(0, 10)).toBe("2027-02-04");
+    expect(cobs[0].vencimento.toISOString().slice(0, 10)).toBe("2026-03-01"); // 1ª parcela NO dia da contratação
+    expect(cobs[11].vencimento.toISOString().slice(0, 10)).toBe("2027-02-01");
     expect(cobs.every((x) => x.valor_centavos === VALOR_ANUAL && x.status === "PENDENTE")).toBe(true);
 
     const enviado = api.assinaturas.get(c.subId)!.entrada;
-    expect(enviado).toMatchObject({ cycle: "MONTHLY", value: VALOR_ANUAL / 100, maxPayments: 12, endDate: "2027-02-04", nextDueDate: "2026-03-04", billingType: "UNDEFINED", externalReference: c.contratoId });
+    expect(enviado).toMatchObject({ cycle: "MONTHLY", value: VALOR_ANUAL / 100, maxPayments: 12, endDate: "2027-02-01", nextDueDate: "2026-03-01", billingType: "UNDEFINED", externalReference: c.contratoId });
     expect(api.clientes).toBe(1);
     expect(await prisma.licencaHistorico.count({ where: { assinatura_id: c.assinaturaId, acao: "CONTRATAR" } })).toBe(1);
   });
@@ -190,12 +193,10 @@ describe("contratação anual", () => {
     expect(api.clientes).toBe(0);
   });
 
-  it("documento inválido, vencimento fora do intervalo e nome vazio são recusados antes de gravar", async () => {
+  it("documento inválido e nome vazio são recusados antes de gravar", async () => {
     const base = { organizacaoId: ids.org, planoCodigo: "ANUAL" as const, nome: "Loja", documento: DOC, usuarioId: ids.usuarioAdmin, ip: null, api };
     await expect(contratarPlano({ ...base, documento: "12345678900" })).rejects.toMatchObject({ codigo: "DOCUMENTO_INVALIDO" });
     await expect(contratarPlano({ ...base, nome: " " })).rejects.toMatchObject({ codigo: "NOME_INVALIDO" });
-    await expect(contratarPlano({ ...base, primeiroVencimento: "2026-02-01" })).rejects.toMatchObject({ codigo: "VENCIMENTO_INVALIDO" });
-    await expect(contratarPlano({ ...base, primeiroVencimento: "2027-01-01" })).rejects.toMatchObject({ codigo: "VENCIMENTO_INVALIDO" });
     expect(await prisma.assinatura.count()).toBe(0);
   });
 
@@ -230,12 +231,12 @@ describe("contratação anual", () => {
 });
 
 describe("recontratação não apaga dívida", () => {
-  it("assinatura cancelada com cobrança VENCIDA: nova contratação é recusada até regularizar; primeiro vencimento da recontratação é sempre o padrão", async () => {
-    const c = await contratar("MENSAL", "2026-03-04");
+  it("assinatura cancelada com cobrança VENCIDA: nova contratação é recusada até regularizar; a recontratação vence no dia em que for celebrada", async () => {
+    const c = await contratar("ANUAL", "2026-03-04"); // plano fechado: o cancelamento é decidido pela plataforma
     hoje("2026-03-20"); // 1ª parcela vencida há 16 dias (suspensa)
     await persistirAvaliacao(c.assinaturaId, "SISTEMA");
     await solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "cancelando para fugir da dívida", api });
-    expect((await prisma.assinatura.findUniqueOrThrow({ where: { id: c.assinaturaId } })).cancelamento_efetivo_em).not.toBeNull();
+    await aprovarCancelamento({ assinaturaId: c.assinaturaId, adminId: ids.usuarioAdmin, efetivoEm: "2026-03-20", justificativa: "acordo comercial registrado", api });
     expect(await prisma.cobranca.count({ where: { assinatura_id: c.assinaturaId, status: "PENDENTE", vencimento: { lt: new Date("2026-03-20") } } })).toBe(1); // a vencida continua devendo
     hoje("2026-03-21");
     await persistirAvaliacao(c.assinaturaId, "SISTEMA");
@@ -243,11 +244,11 @@ describe("recontratação não apaga dívida", () => {
     await expect(contratar("MENSAL")).rejects.toMatchObject({ codigo: "DEBITO_PENDENTE" });
     expect(await prisma.assinatura.count()).toBe(1);
 
-    // quitada a dívida (webhook), pode recontratar — e o vencimento escolhido pelo cliente é ignorado (padrão = hoje + 3)
+    // quitada a dívida (webhook), pode recontratar; a âncora e a 1ª parcela são o dia da nova contratação
     hoje("2026-03-22");
-    await pagar(c.subId, 1, "2026-03-04", VALOR_MENSAL / 100);
-    const nova = await contratar("MENSAL", "2026-04-20");
-    expect(nova.contrato.inicio.toISOString().slice(0, 10)).toBe("2026-03-25");
+    await pagar(c.subId, 1, "2026-03-04", VALOR_ANUAL / 100);
+    const nova = await contratar("MENSAL");
+    expect(nova.contrato.inicio.toISOString().slice(0, 10)).toBe("2026-03-22");
     expect(await prisma.assinatura.count()).toBe(2);
   });
 });
@@ -383,7 +384,7 @@ describe("plano anual: doze cobranças, encerramento e renovação", () => {
     const r = await renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: null, api });
     const novo = await prisma.contrato.findUniqueOrThrow({ where: { id: r.contratoId } });
     expect(novo.ciclo_numero).toBe(2);
-    expect(novo.inicio.toISOString().slice(0, 10)).toBe("2027-03-11"); // hoje + 3
+    expect(novo.inicio.toISOString().slice(0, 10)).toBe("2027-03-08"); // nova contratação celebrada hoje: âncora e 1ª parcela hoje
     expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado!.estado).not.toBe("ENCERRADA");
   });
 });
@@ -401,7 +402,6 @@ describe("cobrança vencida: vencimento, 5º dia, 10º dia e regularização", (
 
   it("percorre o calendário: libera até o 9º dia, avisa no vencimento e no 5º, suspende no 10º (histórico e notificações únicos)", async () => {
     const c = await comParcela1Vencendo();
-    expect((await dia(c.assinaturaId, "2026-03-03")).resultado).toMatchObject({ estado: "AGUARDANDO_PAGAMENTO", acesso: "LIBERADO" });
     expect((await dia(c.assinaturaId, "2026-03-04")).resultado).toMatchObject({ estado: "PAGAMENTO_PENDENTE", acesso: "LIBERADO", avisoNivel: 1 });
     expect((await dia(c.assinaturaId, "2026-03-08")).resultado).toMatchObject({ estado: "PAGAMENTO_PENDENTE", acesso: "LIBERADO" });
     expect((await dia(c.assinaturaId, "2026-03-09")).resultado).toMatchObject({ estado: "EM_TOLERANCIA", acesso: "LIBERADO", avisoNivel: 2, diasRestantesParaSuspensao: 5 });
@@ -577,11 +577,12 @@ describe("webhook do Asaas", () => {
 
   it("pagamento de assinatura que não é nossa é ignorado; assinatura encerrada no Asaas gera aviso de auditoria", async () => {
     const c = await contratar("MENSAL", "2026-03-04");
+    const estadoAntes = await estadoDaAssinatura(c.assinaturaId);
     expect(await pagar("sub_de_outro_cliente", 1, "2026-03-04", 150)).toMatchObject({ http: 200, status: "ignorado" });
     const r = await receberWebhook(TOKEN, JSON.stringify({ id: "evt_sd", event: "SUBSCRIPTION_DELETED", subscription: { id: c.subId, deleted: true } }));
     expect(r.http).toBe(200);
     expect(await prisma.licencaHistorico.count({ where: { assinatura_id: c.assinaturaId, acao: "ASSINATURA_ENCERRADA_NO_ASAAS" } })).toBe(1);
-    expect(await estadoDaAssinatura(c.assinaturaId)).toBe("AGUARDANDO_PAGAMENTO"); // não muda o acesso sozinho
+    expect(await estadoDaAssinatura(c.assinaturaId)).toBe(estadoAntes); // não muda o acesso sozinho
   });
 
   it("evento em ERRO pode ser reprocessado com segurança (idempotente)", async () => {
@@ -628,25 +629,95 @@ describe("conciliação e falhas de comunicação", () => {
 });
 
 // =========================================================================== cancelamento
+/** Plano B contratado em `dia`, com as 12 parcelas pagas no vencimento; devolve com o relógio NO FIM DO PRAZO MÍNIMO. */
+async function mensalPronta(dia = "2026-03-04") {
+  const c = await contratar("MENSAL", dia);
+  for (let n = 1; n <= 12; n++) {
+    const venc = somarMeses(dia, n - 1);
+    hoje(venc);
+    await pagar(c.subId, n, venc, VALOR_MENSAL / 100);
+  }
+  hoje(prazoMinimoAte(dia));
+  return c;
+}
+
 describe("cancelamento", () => {
-  it("MENSAL: encerra a recorrência (cobranças futuras canceladas), repassa ao Asaas e o acesso segue até o fim do período pago", async () => {
+  it("Plano B (recorrência contínua): ANTES de 12 meses o cancelamento é RECUSADO pelo servidor (dia anterior incluído) e nada muda", async () => {
     const c = await contratar("MENSAL", "2026-03-04");
-    hoje("2026-03-04");
     await pagar(c.subId, 1, "2026-03-04", VALOR_MENSAL / 100);
-    hoje("2026-03-10");
-    const r = await solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "mudança de sistema", api });
-    expect(r.efetivadoEm).toBe("2026-04-04"); // 1ª parcela (04/03) cobre até 04/04
+    const foto = async () => ({
+      a: await prisma.assinatura.findUniqueOrThrow({ where: { id: c.assinaturaId } }),
+      contratos: await prisma.contrato.findMany(),
+      cobrancas: await prisma.cobranca.findMany({ orderBy: { numero_parcela: "asc" } }),
+    });
+    const antes = await foto();
+    for (const dia of ["2026-03-10", "2026-12-10", "2027-03-03"]) {
+      hoje(dia);
+      await expect(solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "quero sair", api })).rejects.toMatchObject({ codigo: "PRAZO_MINIMO" });
+    }
+    const depois = await foto();
+    expect(depois.a.cancelamento_pedido_em).toBeNull();
+    expect(depois.a).toEqual(antes.a); // a recusa não grava NADA na assinatura
+    expect(depois.contratos).toEqual(antes.contratos);
+    expect(depois.cobrancas).toEqual(antes.cobrancas);
+    expect(api.cancelamentos).toEqual([]);
+    expect(await prisma.licencaHistorico.count({ where: { acao: { in: ["CANCELAR", "CANCELAMENTO_SOLICITADO"] } } })).toBe(0);
+  });
+
+  it("Plano B: a CHAMADA DIRETA à Server Action também é recusada antes do prazo, mesmo com a assinatura suspensa, e a tela mostra a data", async () => {
+    const c = await contratar("MENSAL", "2026-03-04");
+    hoje("2027-03-03"); // 1 dia antes do fim do prazo mínimo (e com parcelas vencidas: suspensa)
+    await entrarComo("admin@loja.com");
+    const r = await solicitarCancelamentoAction("quero cancelar já");
+    expect(r.sucesso).toBe(false);
+    expect(r.erro).toMatch(/prazo mínimo de 12 meses termina em 2027-03-04/);
+    expect((await prisma.assinatura.findUniqueOrThrow({ where: { id: c.assinaturaId } })).cancelamento_pedido_em).toBeNull();
+    expect(api.cancelamentos).toEqual([]);
+    const painel = (await obterPainel()).assinatura!;
+    expect(painel).toMatchObject({ recorrente: true, prazoMinimoAte: "2027-03-04", podeCancelar: false });
+    // operador: negado por papel, independentemente do prazo
+    await entrarComo("op@loja.com");
+    expect((await solicitarCancelamentoAction("quero cancelar")).sucesso).toBe(false);
+  });
+
+  it("Plano B: DEPOIS dos 12 meses o cancelamento é permitido, interrompe só as cobranças FUTURAS e preserva contratos, parcelas, pagamentos e histórico", async () => {
+    const c = await mensalPronta("2026-03-04"); // relógio em 2027-03-04
+    const antes = await prisma.cobranca.findMany({ where: { contrato_id: c.contratoId }, orderBy: { numero_parcela: "asc" } });
+    const confirmadasAntes = antes.filter((x) => x.status === "CONFIRMADA");
+    expect(confirmadasAntes).toHaveLength(12);
+    const historicoAntes = await prisma.licencaHistorico.count();
+
+    const r = await solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "fim do prazo mínimo", api });
+    expect(r.efetivadoEm).toBe("2027-03-04"); // a 12ª parcela (04/02/2027) cobre até 04/03/2027
     expect(api.cancelamentos).toEqual([c.subId]);
-    expect(await prisma.cobranca.count({ where: { contrato_id: c.contratoId, status: "CANCELADA" } })).toBe(1); // a parcela projetada
+
+    const depois = await prisma.cobranca.findMany({ where: { contrato_id: c.contratoId }, orderBy: { numero_parcela: "asc" } });
+    expect(depois).toHaveLength(antes.length); // nada apagado
+    expect(depois.filter((x) => x.status === "CONFIRMADA")).toEqual(confirmadasAntes); // pagamentos confirmados INTACTOS (inclusive updated_at)
+    expect(depois[12]).toMatchObject({ numero_parcela: 13, status: "CANCELADA" }); // a futura foi interrompida
+    expect(await prisma.contrato.count({ where: { assinatura_id: c.assinaturaId } })).toBe(1);
+    expect((await prisma.contrato.findUniqueOrThrow({ where: { id: c.contratoId } })).status).toBe("CANCELADO");
+    expect(await prisma.licencaHistorico.count()).toBeGreaterThan(historicoAntes); // só se acrescenta
+    expect(await prisma.licencaHistorico.count({ where: { acao: "CANCELAR" } })).toBe(1);
+
+    // acesso até o fim do período já pago; depois, restrito
     expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado).toMatchObject({ acesso: "LIBERADO", cancelamentoAgendado: true });
-    hoje("2026-04-05");
+    hoje("2027-03-05");
     expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado).toMatchObject({ estado: "CANCELADA", acesso: "SOMENTE_ASSINATURA" });
     await expect(solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: null, motivo: "de novo", api })).rejects.toBeInstanceOf(LicencaErro);
   });
 
-  it("MENSAL com o Asaas fora do ar: o cancelamento fica registrado e a conciliação repassa depois", async () => {
+  it("Plano B: no PRIMEIRO dia em que o prazo termina o cancelamento já é possível pela Server Action (e pela tela)", async () => {
+    await mensalPronta("2026-03-04");
+    await entrarComo("admin@loja.com");
+    expect((await obterPainel()).assinatura).toMatchObject({ podeCancelar: true, prazoMinimoAte: "2027-03-04" });
+    const r = await solicitarCancelamentoAction("fim do prazo mínimo, encerrando");
+    expect(r).toMatchObject({ sucesso: true, efetivadoEm: "2027-03-04" });
+  });
+
+  it("Plano B com o Asaas fora do ar: o cancelamento fica registrado e a conciliação repassa depois", async () => {
+    const c = await mensalPronta("2026-03-04");
     process.env.ASAAS_API_KEY = "k";
-    const c = await contratar("MENSAL", "2026-03-04");
     api.falha = transitorio();
     await solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "encerrando", api });
     expect(api.cancelamentos).toEqual([]);
@@ -821,8 +892,8 @@ describe("bloqueio no servidor: nenhuma chamada direta contorna a suspensão", (
 
   it("suspensão e regularização NÃO apagam nem alteram vendas, estoque, caixa, usuários ou funcionários existentes", async () => {
     const loja = await lojaComCaixa();
-    await entrarComo("op@loja.com");
     const c = await contratar("MENSAL", "2026-03-04");
+    await entrarComo("op@loja.com"); // login DEPOIS de ajustar o relógio (a sessão expira por inatividade)
     expect((await sincronizarVendaAction(randomUUID(), payloadVenda(loja.prod, loja.caixaId, loja.func))).sucesso).toBe(true);
     const foto = async () => ({
       vendas: await prisma.venda.findMany({ orderBy: { id: "asc" } }),
@@ -882,22 +953,23 @@ describe("isolamento entre clientes (organizações)", () => {
   it("a situação, as cobranças e as notificações de uma organização não vazam nem afetam a outra", async () => {
     const a = await contratar("MENSAL", "2026-03-04");
     const org2 = (await prisma.organizacao.create({ data: { nome: "Outro Cliente" } })).id;
-    const b0 = await contratarPlano({ organizacaoId: org2, planoCodigo: "ANUAL", nome: "Outro Cliente", documento: "11222333000181", usuarioId: null, ip: null, api, primeiroVencimento: "2026-03-25" });
+    hoje("2026-03-18"); // a outra organização contrata depois: 1ª parcela vence em 18/03
+    const b0 = await contratarPlano({ organizacaoId: org2, planoCodigo: "ANUAL", nome: "Outro Cliente", documento: "11222333000181", usuarioId: null, ip: null, api });
     const b = { ...b0, subId: (await prisma.contrato.findUniqueOrThrow({ where: { id: b0.contratoId } })).asaas_subscription_id! };
 
-    hoje("2026-03-20"); // A está suspensa; B ainda nem venceu
+    hoje("2026-03-20"); // A está suspensa (16 dias); B está no 2º dia de atraso (só aviso)
     const avA = await avaliarOrganizacao(ids.org, { conciliar: false });
     const avB = await avaliarOrganizacao(org2, { conciliar: false });
     expect(avA.resultado!.estado).toBe("SUSPENSA");
-    expect(avB.resultado).toMatchObject({ estado: "AGUARDANDO_PAGAMENTO", acesso: "LIBERADO" });
+    expect(avB.resultado).toMatchObject({ estado: "PAGAMENTO_PENDENTE", acesso: "LIBERADO" });
     expect(avA.contexto!.cobrancas.every((x) => x.assinatura_id === a.assinaturaId)).toBe(true);
     expect(avB.contexto!.cobrancas).toHaveLength(12);
     expect(avB.contexto!.cobrancas.every((x) => x.assinatura_id === b.assinaturaId)).toBe(true);
-    expect(await notifs(b.assinaturaId)).toEqual([]);
+    expect(await notifs(b.assinaturaId)).toEqual(["PAGAMENTO_PENDENTE"]); // sem suspensão: o atraso da A não contamina a B
     expect(await notifs(a.assinaturaId)).toContain("SUSPENSAO");
 
     // pagamento da B nunca toca na A
-    await receberWebhook(TOKEN, evento("evt_b1", "PAYMENT_RECEIVED", { id: "pay_b1", subscription: b.subId, status: "RECEIVED", value: VALOR_ANUAL / 100, dueDate: "2026-03-25" }));
+    await receberWebhook(TOKEN, evento("evt_b1", "PAYMENT_RECEIVED", { id: "pay_b1", subscription: b.subId, status: "RECEIVED", value: VALOR_ANUAL / 100, dueDate: "2026-03-18" }));
     expect(await prisma.cobranca.count({ where: { assinatura_id: a.assinaturaId, status: "CONFIRMADA" } })).toBe(0);
     expect(await estadoDaAssinatura(a.assinaturaId)).toBe("SUSPENSA");
 
@@ -913,7 +985,7 @@ describe("isolamento entre clientes (organizações)", () => {
   it("marcar avisos como lidos só afeta a organização da instalação (ids de outra organização são ignorados)", async () => {
     const a = await contratar("MENSAL", "2026-03-04");
     const org2 = (await prisma.organizacao.create({ data: { nome: "Outro Cliente" } })).id;
-    const b = await contratarPlano({ organizacaoId: org2, planoCodigo: "MENSAL", nome: "Outro Cliente", documento: "11222333000181", usuarioId: null, ip: null, api, primeiroVencimento: "2026-03-04" });
+    const b = await contratarPlano({ organizacaoId: org2, planoCodigo: "MENSAL", nome: "Outro Cliente", documento: "11222333000181", usuarioId: null, ip: null, api });
     hoje("2026-03-10");
     await avaliarOrganizacao(ids.org, { conciliar: false });
     await avaliarOrganizacao(org2, { conciliar: false });
@@ -944,6 +1016,178 @@ describe("notificações dentro do sistema (sem fingir e-mail)", () => {
 });
 
 // =========================================================================== migration
+// =========================================================================== regras dos dois contratos
+async function reiniciarLicenca() {
+  await prisma.$executeRawUnsafe('TRUNCATE TABLE "licenca_notificacoes","licenca_historico","eventos_asaas","cobrancas","contratos","assinaturas","organizacoes" RESTART IDENTITY CASCADE');
+  api = new FakeAsaas();
+  ids.org = (await prisma.organizacao.create({ data: { nome: "Conveniência União" } })).id;
+}
+const dia = (d: Date) => d.toISOString().slice(0, 10);
+const vencimentosDe = async (contratoId: string) => (await prisma.cobranca.findMany({ where: { contrato_id: contratoId }, orderBy: { numero_parcela: "asc" } })).map((c) => dia(c.vencimento));
+
+describe("os dois planos têm contrato inicial de 12 meses", () => {
+  it("Plano A (anual fechado): 12 parcelas, termina em 12 meses, sem recorrência; Plano B: mínimo de 12 meses, sem fim, recorrência contínua", async () => {
+    const a = await contratar("ANUAL", "2026-03-15");
+    expect(a.contrato).toMatchObject({ tipo: "ANUAL", parcelas_previstas: 12 });
+    expect(dia(a.contrato.fim!)).toBe("2027-03-15");
+    expect(api.assinaturas.get(a.subId)!.entrada).toMatchObject({ maxPayments: 12, endDate: "2027-02-15" });
+    const painelA = (await obterPainel()).assinatura!;
+    expect(painelA).toMatchObject({ recorrente: false, prazoMinimoAte: "2027-03-15", planoNome: "Plano anual fechado", parcelasPrevistas: 12 });
+
+    await reiniciarLicenca();
+    const b = await contratar("MENSAL", "2026-03-15");
+    expect(b.contrato).toMatchObject({ tipo: "MENSAL", parcelas_previstas: null, fim: null });
+    expect(api.assinaturas.get(b.subId)!.entrada.maxPayments).toBeUndefined();
+    expect(api.assinaturas.get(b.subId)!.entrada.endDate).toBeUndefined();
+    const painelB = (await obterPainel()).assinatura!;
+    expect(painelB).toMatchObject({ recorrente: true, prazoMinimoAte: "2027-03-15", podeCancelar: false, planoNome: "Plano anual com recorrência contínua", parcelasPrevistas: null });
+
+    const painel = await obterPainel();
+    expect(painel.planos.map((p) => [p.codigo, p.nome, p.mesesContrato])).toEqual([["ANUAL", "Plano anual fechado", 12], ["MENSAL", "Plano anual com recorrência contínua", 12]]);
+  });
+
+  it("Plano A: após a 12ª parcela o contrato termina e NENHUMA cobrança nem assinatura nova é criada; continuar exige aceite expresso de novo contrato", async () => {
+    const c = await contratar("ANUAL", "2026-03-04");
+    for (let n = 1; n <= 12; n++) {
+      const venc = somarMeses("2026-03-04", n - 1);
+      hoje(venc);
+      await pagar(c.subId, n, venc);
+    }
+    hoje("2027-03-04");
+    const av = await persistirAvaliacao(c.assinaturaId, "SISTEMA");
+    expect(av.resultado!.estado).toBe("ENCERRADA");
+    expect((await prisma.contrato.findUniqueOrThrow({ where: { id: c.contratoId } })).status).toBe("ENCERRADO");
+    expect(await prisma.cobranca.count({ where: { contrato_id: c.contratoId } })).toBe(12);
+    expect(await prisma.contrato.count()).toBe(1);
+    expect(api.assinaturas.size).toBe(1);
+    expect(api.cancelamentos).toEqual([]);
+    // só o aceite expresso cria o novo contrato
+    await renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: null, api });
+    expect(await prisma.contrato.count()).toBe(2);
+  });
+
+  it("Plano B: depois da 12ª parcela a recorrência CONTINUA (contrato ativo, próxima parcela projetada, assinatura do Asaas intacta, sem novo contrato)", async () => {
+    const c = await mensalPronta("2026-03-04"); // 12 pagas; relógio no fim do prazo mínimo
+    expect((await prisma.contrato.findUniqueOrThrow({ where: { id: c.contratoId } })).status).toBe("ATIVO");
+    const treze = await prisma.cobranca.findFirstOrThrow({ where: { contrato_id: c.contratoId, numero_parcela: 13 } });
+    expect(treze).toMatchObject({ status: "PENDENTE" });
+    expect(dia(treze.vencimento)).toBe("2027-03-04");
+    expect(api.cancelamentos).toEqual([]);
+    expect(api.assinaturas.get(c.subId)!.cancelada).toBe(false);
+
+    const av = await persistirAvaliacao(c.assinaturaId, "SISTEMA");
+    expect(av.resultado).toMatchObject({ parcelasPagas: 12, parcelasPrevistas: null, avisoRenovacao: false, diasParaFimContrato: null });
+    expect(av.resultado!.estado).not.toBe("ENCERRADA");
+    expect(av.contrato!.fim).toBeNull();
+
+    // e o ciclo segue: 13ª e 14ª pagas, 15ª já projetada; continua sendo um único contrato
+    hoje("2027-03-04");
+    await pagar(c.subId, 13, "2027-03-04", VALOR_MENSAL / 100);
+    hoje("2027-04-04");
+    await pagar(c.subId, 14, "2027-04-04", VALOR_MENSAL / 100);
+    expect(dia((await prisma.cobranca.findFirstOrThrow({ where: { contrato_id: c.contratoId, numero_parcela: 15 } })).vencimento)).toBe("2027-05-04");
+    expect(await prisma.contrato.count()).toBe(1);
+    expect(await prisma.cobranca.count({ where: { contrato_id: c.contratoId, status: "CONFIRMADA" } })).toBe(14);
+  });
+
+  it("contrato MENSAL já existente (gravado antes desta regra): o prazo mínimo parte do início gravado, sem alterar nenhum registro", async () => {
+    const plano = await prisma.plano.findUniqueOrThrow({ where: { codigo: "MENSAL" } });
+    const a = await prisma.assinatura.create({ data: { organizacao_id: ids.org, plano_id: plano.id } });
+    const k = await prisma.contrato.create({ data: { assinatura_id: a.id, ciclo_numero: 1, tipo: "MENSAL", valor_mensal_centavos: VALOR_MENSAL, inicio: new Date("2026-03-04T00:00:00Z"), aceite_em: new Date() } });
+    await prisma.cobranca.create({ data: { contrato_id: k.id, assinatura_id: a.id, numero_parcela: 1, vencimento: new Date("2026-03-04T00:00:00Z"), valor_centavos: VALOR_MENSAL, status: "CONFIRMADA" } });
+    const imutaveis = async () => (await prisma.contrato.findMany()).map(({ status: _s, updated_at: _u, ...resto }) => resto); // o status é derivado (aguardando → ativo) e pode ser reavaliado
+    const antes = await imutaveis();
+    hoje("2026-12-01");
+    expect((await obterPainel()).assinatura).toMatchObject({ prazoMinimoAte: "2027-03-04", podeCancelar: false, recorrente: true });
+    await expect(solicitarCancelamento({ assinaturaId: a.id, usuarioId: null, motivo: "quero sair", api })).rejects.toMatchObject({ codigo: "PRAZO_MINIMO" });
+    expect(await imutaveis()).toEqual(antes); // início (âncora), valor, tipo, ciclo e aceite permanecem como gravados
+    hoje("2027-03-04");
+    expect((await solicitarCancelamento({ assinaturaId: a.id, usuarioId: null, motivo: "prazo cumprido", api })).efetivadoEm).toBe("2027-03-04"); // período já pago (parcela 1) terminou há muito: efetiva hoje
+  });
+});
+
+describe("vencimentos acompanham o dia da contratação", () => {
+  const casos: [string, Record<number, string>][] = [
+    ["2026-01-15", { 0: "2026-01-15", 1: "2026-02-15", 11: "2026-12-15" }],
+    ["2026-01-30", { 0: "2026-01-30", 1: "2026-02-28", 2: "2026-03-30", 3: "2026-04-30", 4: "2026-05-30" }],
+    ["2026-01-31", { 0: "2026-01-31", 1: "2026-02-28", 2: "2026-03-31", 3: "2026-04-30", 10: "2026-11-30", 11: "2026-12-31" }],
+    ["2028-01-31", { 1: "2028-02-29", 2: "2028-03-31" }], // ano bissexto
+    ["2028-01-30", { 1: "2028-02-29", 2: "2028-03-30" }],
+    ["2026-12-31", { 1: "2027-01-31", 2: "2027-02-28", 3: "2027-03-31" }], // virada de ano
+  ];
+  it.each(casos)("contratação em %s (Plano A): 12 cobranças ancoradas, 1ª na data, Asaas recebe a mesma âncora e a 12ª como endDate", async (diaContrato, pontos) => {
+    await reiniciarLicenca();
+    const c = await contratar("ANUAL", diaContrato);
+    const venc = await vencimentosDe(c.contratoId);
+    expect(venc).toEqual(gerarCronograma(diaContrato, 12).map((p) => p.vencimento));
+    expect(venc[0]).toBe(diaContrato); // 1ª parcela NA data da contratação
+    for (const [i, esperado] of Object.entries(pontos)) expect(venc[Number(i)], `parcela ${Number(i) + 1}`).toBe(esperado);
+    expect(dia(c.contrato.inicio)).toBe(diaContrato);
+    expect(dia(c.contrato.fim!)).toBe(fimDoContratoAnual(diaContrato));
+    const enviado = api.assinaturas.get(c.subId)!.entrada;
+    expect(enviado.nextDueDate).toBe(diaContrato);
+    expect(enviado.endDate).toBe(venc[11]); // coerente com o calendário interno
+    expect(enviado.maxPayments).toBe(12);
+  });
+
+  it("não há deslocamento por UTC: contratar às 23h30 em São Paulo (02h30 UTC do dia seguinte) ancora no dia de São Paulo", async () => {
+    await reiniciarLicenca();
+    vi.setSystemTime(new Date("2026-03-01T02:30:00Z")); // 28/02 23h30 em São Paulo
+    const c1 = await contratar("ANUAL");
+    expect(dia(c1.contrato.inicio)).toBe("2026-02-28");
+    expect((await vencimentosDe(c1.contratoId)).slice(0, 3)).toEqual(["2026-02-28", "2026-03-28", "2026-04-28"]);
+    expect(api.assinaturas.get(c1.subId)!.entrada.nextDueDate).toBe("2026-02-28");
+
+    await reiniciarLicenca();
+    vi.setSystemTime(new Date("2026-03-01T03:00:00Z")); // 00h00 de 01/03 em São Paulo
+    const c2 = await contratar("ANUAL");
+    expect(dia(c2.contrato.inicio)).toBe("2026-03-01");
+
+    await reiniciarLicenca();
+    vi.setSystemTime(new Date("2027-01-01T01:00:00Z")); // 31/12 22h em São Paulo (virada de ano em UTC)
+    const c3 = await contratar("MENSAL");
+    expect(dia(c3.contrato.inicio)).toBe("2026-12-31");
+    expect((await vencimentosDe(c3.contratoId))[0]).toBe("2026-12-31");
+  });
+
+  it("Plano B: a próxima parcela projetada parte SEMPRE da âncora original (31/01 → 28/02 → 31/03 → 30/04), inclusive em ano bissexto", async () => {
+    await reiniciarLicenca();
+    const c = await contratar("MENSAL", "2026-01-31");
+    const esperado = ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30", "2026-05-31", "2026-06-30"];
+    expect(await vencimentosDe(c.contratoId)).toEqual([esperado[0]]); // a 1ª, no dia da contratação
+    for (let n = 1; n < esperado.length; n++) {
+      hoje(esperado[n - 1]);
+      await pagar(c.subId, n, esperado[n - 1], VALOR_MENSAL / 100);
+      expect((await vencimentosDe(c.contratoId))[n], `parcela ${n + 1}`).toBe(esperado[n]);
+    }
+    await reiniciarLicenca();
+    const b = await contratar("MENSAL", "2028-01-31");
+    hoje("2028-01-31");
+    await pagar(b.subId, 1, "2028-01-31", VALOR_MENSAL / 100);
+    hoje("2028-02-29");
+    await pagar(b.subId, 2, "2028-02-29", VALOR_MENSAL / 100);
+    expect((await vencimentosDe(b.contratoId)).slice(0, 3)).toEqual(["2028-01-31", "2028-02-29", "2028-03-31"]);
+  });
+
+  it("se o Asaas informar outro vencimento, o dele vale para a cobrança, a divergência fica REGISTRADA e a âncora interna não muda", async () => {
+    await reiniciarLicenca();
+    const c = await contratar("MENSAL", "2026-01-31");
+    hoje("2026-01-31");
+    await pagar(c.subId, 1, "2026-01-31", VALOR_MENSAL / 100);
+    // o Asaas gera a 2ª cobrança com vencimento diferente do calendário interno (28/02)
+    await receberWebhook(TOKEN, evento("evt_div", "PAYMENT_CREATED", { id: "pay_div2", subscription: c.subId, status: "PENDING", value: VALOR_MENSAL / 100, dueDate: "2026-03-02" }, "2026-02-01 10:00:00"));
+    const p2 = await prisma.cobranca.findFirstOrThrow({ where: { contrato_id: c.contratoId, numero_parcela: 2 } });
+    expect(dia(p2.vencimento)).toBe("2026-03-02");
+    expect(p2.asaas_payment_id).toBe("pay_div2");
+    const reg = await prisma.licencaHistorico.findFirstOrThrow({ where: { acao: "VENCIMENTO_AJUSTADO_PELO_ASAAS" } });
+    expect(reg.detalhes).toEqual({ de: "2026-02-28", para: "2026-03-02" });
+    expect(dia((await prisma.contrato.findUniqueOrThrow({ where: { id: c.contratoId } })).inicio)).toBe("2026-01-31"); // âncora permanente
+    hoje("2026-03-02");
+    await receberWebhook(TOKEN, evento("evt_div_pg", "PAYMENT_RECEIVED", { id: "pay_div2", subscription: c.subId, status: "RECEIVED", value: VALOR_MENSAL / 100, dueDate: "2026-03-02" }, "2026-03-02 10:00:00"));
+    expect(dia((await prisma.cobranca.findFirstOrThrow({ where: { contrato_id: c.contratoId, numero_parcela: 3 } })).vencimento)).toBe("2026-03-31"); // volta ao dia original
+  });
+});
+
 describe("estrutura do banco", () => {
   it("planos nascem SEM preço e as tabelas novas têm constraints de integridade", async () => {
     const constraints = await prisma.$queryRaw<{ conname: string }[]>`SELECT conname FROM pg_constraint WHERE conname IN ('assinaturas_estado_check','cobrancas_status_check','contratos_anual_check','assinaturas_override_check','planos_tolerancia_check')`;

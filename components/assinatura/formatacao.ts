@@ -33,10 +33,11 @@ export const ROTULO_SITUACAO_COBRANCA: Record<string, { texto: string; classe: s
 
 /** Texto-base das condições. Sujeito à revisão comercial/jurídica ANTES da ativação em produção (ver LICENCIAMENTO.md). */
 export const CONDICOES_CONTRATUAIS = [
-  "Plano anual: contrato mínimo de 12 meses, pago em 12 mensalidades. A 12ª mensalidade encerra a recorrência; a renovação nunca é automática e depende do seu aceite. Avisamos 30 dias antes do término e durante o último mês.",
-  "Plano mensal: cobrança todo mês, por prazo indeterminado, até você cancelar. O cancelamento interrompe as próximas cobranças e o acesso segue até o fim do período já pago.",
+  "Os dois planos têm contrato inicial de 12 meses. O vencimento mensal é sempre no dia em que o contrato foi celebrado (em meses sem esse dia, vence no último dia do mês e volta ao dia original no mês seguinte). A primeira mensalidade vence no dia da contratação.",
+  "Plano anual fechado: 12 mensalidades. A 12ª mensalidade encerra o contrato e nenhuma nova cobrança é criada. Para continuar, você aceita expressamente um novo contrato: a renovação nunca é automática. Avisamos 30 dias antes do término e durante o último mês.",
+  "Plano anual com recorrência contínua: prazo mínimo de 12 meses, sem possibilidade de cancelar a recorrência nesse período. Depois dos 12 meses a cobrança mensal continua automaticamente até você cancelar. O cancelamento interrompe só as cobranças futuras: contratos, parcelas, pagamentos e histórico são preservados, e o acesso segue até o fim do período já pago.",
   "Pagamento em atraso: no vencimento o sistema continua liberado, com aviso de pagamento pendente. Com 5 dias de atraso você recebe o segundo aviso, informando quantos dias restam. Com 10 dias de atraso sem confirmação do pagamento, o acesso operacional é suspenso.",
   "Durante a suspensão você continua podendo entrar, consultar e pagar as cobranças, falar com o suporte e sair. Nenhum dado seu é apagado ou alterado, e as vendas já registradas no aparelho ficam guardadas e são enviadas depois da regularização.",
   "O pagamento confirmado regulariza a assinatura e libera o acesso automaticamente. A confirmação vem do banco/Asaas, nunca apenas do retorno da página de pagamento.",
-  "Cancelamento antecipado de contrato anual: o pedido é registrado e analisado conforme as condições contratuais acordadas com a SYSGC. Nenhuma multa ou cobrança de saldo é calculada automaticamente por este sistema.",
+  "Cancelamento antecipado: no plano anual fechado o pedido é registrado e analisado conforme as condições contratuais acordadas com a SYSGC; no plano com recorrência contínua ele não é possível antes dos 12 meses. Nenhuma multa, saldo devedor ou penalidade é calculada automaticamente por este sistema.",
 ];

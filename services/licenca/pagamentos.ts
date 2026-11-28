@@ -1,7 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { centavosDoValor, type AcaoCobranca } from "@/lib/licenca/asaas-eventos";
 import { somarMeses } from "@/lib/licenca/cronograma";
-import { iso, paraDate, travarAssinatura, criarNotificacoes } from "./nucleo";
+import { iso, paraDate, travarAssinatura, criarNotificacoes, registrarHistorico } from "./nucleo";
 import { prisma } from "../prisma/client";
 
 /**
@@ -102,6 +102,7 @@ export async function aplicarPagamento(pag: PagamentoRecebido, acao: AcaoCobranc
     // Pagamento ainda não vinculado: o vencimento do Asaas é a verdade.
     if (!cob.asaas_payment_id && pag.dueDate && iso(cob.vencimento) !== pag.dueDate) dados.vencimento = paraDate(pag.dueDate);
 
+    const ajusteVencimento = dados.vencimento ? { de: iso(cob.vencimento), para: pag.dueDate } : null;
     let confirmouAgora = false;
     if (acao.tipo === "STATUS") {
       if (acao.status === "CONFIRMADA") {
@@ -119,6 +120,21 @@ export async function aplicarPagamento(pag: PagamentoRecebido, acao: AcaoCobranc
       }
     }
     await tx.cobranca.update({ where: { id: cob.id }, data: dados });
+
+    // O vencimento do Asaas prevalece (é o que o cliente efetivamente paga), mas qualquer diferença em relação ao calendário
+    // ancorado na data da contratação fica REGISTRADA (a doc do Asaas não descreve o cálculo para os dias 29–31).
+    if (ajusteVencimento) {
+      const a = await tx.assinatura.findUniqueOrThrow({ where: { id: assinaturaId }, select: { organizacao_id: true } });
+      await registrarHistorico(tx, {
+        assinaturaId,
+        organizacaoId: a.organizacao_id,
+        tipo: "ACAO",
+        origem: "SISTEMA",
+        acao: "VENCIMENTO_AJUSTADO_PELO_ASAAS",
+        motivo: `Parcela ${cob.numero_parcela}: calendário interno ${ajusteVencimento.de}, vencimento informado pelo Asaas ${ajusteVencimento.para}`,
+        detalhes: ajusteVencimento,
+      });
+    }
 
     if (confirmouAgora) {
       const assinatura = await tx.assinatura.findUniqueOrThrow({ where: { id: assinaturaId } });

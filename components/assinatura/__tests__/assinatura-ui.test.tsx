@@ -43,8 +43,8 @@ import { Sidebar } from "@/components/layout/Sidebar";
 import type { PainelAssinatura as Painel } from "@/services/licenca/painel.service";
 
 const planos: Painel["planos"] = [
-  { codigo: "ANUAL", nome: "Plano anual (contrato de 12 meses)", valorCentavos: null, adesaoCentavos: null, mesesContrato: 12, disponivel: false },
-  { codigo: "MENSAL", nome: "Plano mensal (recorrência contínua)", valorCentavos: 15000, adesaoCentavos: null, mesesContrato: null, disponivel: true },
+  { codigo: "ANUAL", nome: "Plano anual fechado", descricao: "Contrato de 12 meses, em 12 mensalidades. Ao fim da 12ª o contrato termina.", valorCentavos: null, adesaoCentavos: null, mesesContrato: 12, disponivel: false },
+  { codigo: "MENSAL", nome: "Plano anual com recorrência contínua", descricao: "Prazo mínimo de 12 meses. Depois disso a cobrança mensal continua sozinha até você cancelar.", valorCentavos: 15000, adesaoCentavos: null, mesesContrato: 12, disponivel: true },
 ];
 
 function painel(extra: Partial<NonNullable<Painel["assinatura"]>> | null, cobrancas: Painel["cobrancas"] = [], notificacoes: Painel["notificacoes"] = []): Painel {
@@ -58,7 +58,7 @@ function painel(extra: Partial<NonNullable<Painel["assinatura"]>> | null, cobran
       extra === null
         ? null
         : {
-            id: "a1", planoCodigo: "ANUAL", planoNome: "Plano anual (contrato de 12 meses)", tipo: "ANUAL", valorMensalCentavos: 12000, estado: "ATIVA", acesso: "LIBERADO",
+            id: "a1", planoCodigo: "ANUAL", planoNome: "Plano anual fechado", tipo: "ANUAL", recorrente: false, prazoMinimoAte: "2027-03-04", podeCancelar: true, valorMensalCentavos: 12000, estado: "ATIVA", acesso: "LIBERADO",
             mensagem: "Assinatura ativa.", avisoNivel: 0, ciclo: 1, inicio: "2026-03-04", fim: "2027-03-04", proximoVencimento: "2026-09-04",
             parcelasPagas: 5, parcelasPrevistas: 12, parcelasPendentes: 7, diasAtraso: null, diasRestantesParaSuspensao: null, suspensaoEm: null,
             avisoRenovacao: false, diasParaFim: 200, podeRenovar: false, cancelamentoSolicitado: false, cancelamentoEfetivoEm: null, integracaoPendente: false, liberadoManualmente: false,
@@ -75,7 +75,7 @@ describe("tela Assinatura — o que o cliente vê", () => {
   it("assinatura ativa: plano, valor, situação, datas, próximo vencimento e mensalidades pagas (5 de 12)", () => {
     const html = render(painel({}, [cob(3, "PAGA"), cob(4, "PENDENTE")]));
     expect(html).toContain("Ativa");
-    expect(html).toContain("Plano anual");
+    expect(html).toContain("Plano anual fechado");
     expect(html).toContain("R$ 120,00 / mês");
     expect(html).toContain("04/03/2026");
     expect(html).toContain("04/03/2027");
@@ -86,9 +86,11 @@ describe("tela Assinatura — o que o cliente vê", () => {
     expect(html).toContain("Condições contratuais");
     expect(html).toContain("/suporte");
   });
-  it("plano mensal: 'Sem prazo (até cancelar)' e sem barra de progresso", () => {
-    const html = render(painel({ tipo: "MENSAL", planoCodigo: "MENSAL", planoNome: "Plano mensal (recorrência contínua)", fim: null, parcelasPrevistas: null, parcelasPendentes: null, parcelasPagas: 14 }));
-    expect(html).toContain("Sem prazo (até cancelar)");
+  it("plano com recorrência contínua: prazo mínimo exibido, sem término e sem barra de progresso", () => {
+    const html = render(painel({ tipo: "MENSAL", recorrente: true, podeCancelar: true, planoCodigo: "MENSAL", planoNome: "Plano anual com recorrência contínua", fim: null, parcelasPrevistas: null, parcelasPendentes: null, parcelasPagas: 14 }));
+    expect(html).toContain("Recorrência contínua (até cancelar)");
+    expect(html).toContain("Prazo mínimo (12 meses)");
+    expect(html).toContain("até 04/03/2027");
     expect(html).toContain("14 paga(s)");
     expect(html).not.toContain('role="progressbar"');
   });
@@ -127,6 +129,31 @@ describe("tela Assinatura — o que o cliente vê", () => {
     expect(html).toContain("Indisponível até o valor ser definido");
     expect(html).toContain("R$ 150,00 / mês");
     expect(html).toMatch(/<button[^>]*disabled[^>]*>[^]*?Plano anual/);
+  });
+  it("recorrência contínua ANTES do prazo mínimo: sem botão de cancelar e com a data a partir da qual será possível", () => {
+    const html = render(painel({ tipo: "MENSAL", recorrente: true, podeCancelar: false, prazoMinimoAte: "2027-03-04", fim: null, parcelasPrevistas: null, parcelasPendentes: null }));
+    expect(html).not.toContain("Cancelar recorrência");
+    expect(html).not.toContain("Cancelar assinatura");
+    expect(html).toContain("O prazo mínimo de 12 meses vai até 04/03/2027");
+  });
+  it("recorrência contínua DEPOIS do prazo mínimo: botão 'Cancelar recorrência' disponível ao administrador", () => {
+    const html = render(painel({ tipo: "MENSAL", recorrente: true, podeCancelar: true, fim: null, parcelasPrevistas: null, parcelasPendentes: null }));
+    expect(html).toContain("Cancelar recorrência");
+    expect(html).not.toContain("O prazo mínimo de 12 meses vai até");
+  });
+  it("sem assinatura: os DOIS planos são apresentados com contrato de 12 meses e suas descrições", () => {
+    const html = render(painel(null));
+    expect(html).toContain("Plano anual fechado");
+    expect(html).toContain("Plano anual com recorrência contínua");
+    expect(html).toContain("Prazo mínimo de 12 meses");
+    expect(html).toContain("Ao fim da 12ª o contrato termina");
+  });
+  it("condições contratuais descrevem o vencimento no dia da contratação e a regra de cada plano", () => {
+    const html = render(painel({}));
+    expect(html).toContain("sempre no dia em que o contrato foi celebrado");
+    expect(html).toContain("A primeira mensalidade vence no dia da contratação");
+    expect(html).toContain("sem possibilidade de cancelar a recorrência nesse período");
+    expect(html).toContain("renovação nunca é automática");
   });
   it("modo de implantação (licenciamento desligado): avisa que nada é bloqueado", () => {
     expect(render({ ...painel({}), licenciamentoAtivo: false })).toContain("nenhum acesso é bloqueado");

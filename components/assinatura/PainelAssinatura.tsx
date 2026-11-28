@@ -121,11 +121,12 @@ export function PainelAssinatura({ painel, ehAdmin, ehPlataforma }: Props) {
           </Card>
 
           <section aria-label="Resumo do contrato" className="grid grid-cols-2 lg:grid-cols-3 gap-3">
-            <Fato rotulo="Plano" valor={a.planoNome.split(" (")[0]} />
+            <Fato rotulo="Plano" valor={a.planoNome} />
             <Fato rotulo="Valor" valor={`${reais(a.valorMensalCentavos)} / mês`} />
             <Fato rotulo="Próximo vencimento" valor={dataBr(a.proximoVencimento)} />
             <Fato rotulo="Início" valor={dataBr(a.inicio)} />
-            <Fato rotulo="Término" valor={a.fim ? dataBr(a.fim) : "Sem prazo (até cancelar)"} />
+            <Fato rotulo="Término" valor={a.fim ? dataBr(a.fim) : "Recorrência contínua (até cancelar)"} />
+            {a.recorrente && <Fato rotulo="Prazo mínimo (12 meses)" valor={`até ${dataBr(a.prazoMinimoAte)}`} />}
             <Fato
               rotulo="Mensalidades"
               valor={a.parcelasPrevistas ? `${a.parcelasPagas} de ${a.parcelasPrevistas} pagas` : `${a.parcelasPagas} paga(s)`}
@@ -190,10 +191,16 @@ export function PainelAssinatura({ painel, ehAdmin, ehPlataforma }: Props) {
           </Card>
 
           {ehAdmin && !a.cancelamentoSolicitado && !["CANCELADA", "ENCERRADA"].includes(a.estado) && (
-            <div>
-              <Button variante="ghost" tamanho="sm" onClick={() => setModal("cancelar")}>
-                Cancelar assinatura
-              </Button>
+            <div data-testid="area-cancelamento">
+              {a.podeCancelar ? (
+                <Button variante="ghost" tamanho="sm" onClick={() => setModal("cancelar")}>
+                  {a.recorrente ? "Cancelar recorrência" : "Cancelar assinatura"}
+                </Button>
+              ) : (
+                <p className="text-sm text-slate-500">
+                  O prazo mínimo de 12 meses vai até {dataBr(a.prazoMinimoAte)}. O cancelamento da recorrência fica disponível a partir dessa data.
+                </p>
+              )}
             </div>
           )}
         </>
@@ -268,7 +275,7 @@ export function PainelAssinatura({ painel, ehAdmin, ehPlataforma }: Props) {
         }
       >
         <p className="text-sm text-slate-600 mb-3">
-          {a?.tipo === "ANUAL" ? "Por ser um contrato anual, o pedido é registrado e analisado conforme as condições contratuais. O acesso continua normal enquanto isso." : "Não haverá novas cobranças. O acesso segue até o fim do período já pago."}
+          {a?.tipo === "ANUAL" ? "Por ser um contrato anual fechado, o pedido é registrado e analisado conforme as condições contratuais. O acesso continua normal enquanto isso." : "As cobranças futuras serão interrompidas. Contratos, parcelas, pagamentos e histórico são preservados, e o acesso segue até o fim do período já pago."}
         </p>
         <Input rotulo="Motivo do cancelamento" value={motivo} onChange={(e) => setMotivo(e.target.value)} maxLength={300} />
       </Modal>
@@ -327,8 +334,8 @@ function Contratar({ painel, ehAdmin }: { painel: Painel; ehAdmin: boolean }) {
             onClick={() => setPlano(p.codigo)}
             className={`text-left rounded-2xl border p-4 transition-colors disabled:opacity-60 ${plano === p.codigo ? "border-brand-700 ring-2 ring-brand-200 bg-sky-50" : "border-slate-200 bg-white hover:border-brand-600"}`}
           >
-            <p className="font-semibold text-slate-900">{p.codigo === "ANUAL" ? "Plano anual" : "Plano mensal"}</p>
-            <p className="text-sm text-slate-500">{p.codigo === "ANUAL" ? "Contrato de 12 meses, em 12 mensalidades" : "Recorrência mensal, cancele quando quiser"}</p>
+            <p className="font-semibold text-slate-900">{p.nome}</p>
+            <p className="text-sm text-slate-500">{p.descricao}</p>
             <p className="mt-2 text-lg font-bold tabular-nums">{p.valorCentavos === null ? "Valor a definir" : `${reais(p.valorCentavos)} / mês`}</p>
             {p.valorCentavos === null && <p className="text-xs text-warning-700">Indisponível até o valor ser definido. Fale com o suporte.</p>}
           </button>
