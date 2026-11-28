@@ -59,7 +59,14 @@ export function VendaRevisaoCartao({ venda }: { venda: VendaEmRevisao }) {
             Funcionário no PDV: {venda.funcionario_nome ?? "(não encontrado)"} · Enviada por: {venda.enviada_por ?? "—"}
           </p>
         </div>
-        <p className="text-lg font-bold text-slate-900 tabular-nums">{moeda(venda.total_informado)}</p>
+        <div className="text-right">
+          <p className="text-lg font-bold text-slate-900 tabular-nums">{moeda(venda.total_informado)}</p>
+          {venda.desconto_modo !== "NONE" && (
+            <p className="text-xs text-slate-500">
+              {venda.desconto_modo === "ITEM" ? "Desconto por produto" : "Desconto no total"}: − {moeda(venda.desconto_total)}
+            </p>
+          )}
+        </div>
       </div>
 
       <ul className="flex flex-col gap-1">
@@ -81,6 +88,7 @@ export function VendaRevisaoCartao({ venda }: { venda: VendaEmRevisao }) {
             <th className="py-1 text-right">Qtd</th>
             <th className="py-1 text-right">Preço informado</th>
             <th className="py-1 text-right">Preço cadastrado</th>
+            <th className="py-1 text-right">Desconto (un.)</th>
           </tr>
         </thead>
         <tbody>
@@ -90,6 +98,7 @@ export function VendaRevisaoCartao({ venda }: { venda: VendaEmRevisao }) {
               <td className="py-1.5 text-right tabular-nums">{i.quantidade}</td>
               <td className="py-1.5 text-right tabular-nums">{moeda(i.preco_informado)}</td>
               <td className="py-1.5 text-right tabular-nums">{moeda(i.preco_cadastrado)}</td>
+              <td className="py-1.5 text-right tabular-nums">{i.desconto_unitario > 0 ? `− ${moeda(i.desconto_unitario)}` : "—"}</td>
             </tr>
           ))}
         </tbody>

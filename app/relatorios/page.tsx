@@ -46,6 +46,8 @@ export default async function RelatoriosPage({ searchParams }: { searchParams: P
     created_at: v.created_at,
     funcionario_nome: v.funcionario_nome,
     total: v.total,
+    desconto: v.desconto_centavos / 100,
+    desconto_modo: v.desconto_modo,
     forma_pagamento: v.forma_pagamento,
     cancelada: v.cancelada,
   }));

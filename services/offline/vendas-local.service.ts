@@ -7,10 +7,14 @@ import { obterPapelDispositivo } from "./dispositivo.service";
 import { gerarUuid } from "@/lib/utils/uuid";
 import { exigirCaixaAbertoLocal, movimentosDaVenda, estaOnline, CaixaLocalError } from "./caixa-local.service";
 import { validarPagamentosVenda, type PagamentoVenda } from "@/lib/caixa/validacao";
-import { totalEmCentavos } from "@/lib/vendas/validacao-sincronizacao";
+import { calcularVenda, type DescontoInformado } from "@/lib/vendas/desconto";
+import { CHAVE_DESCONTO_VENDA } from "./carrinho-local.service";
 
 export interface DadosVendaLocal {
+  /** Preços ORIGINAIS; o desconto por produto vem em `itens[].desconto`. */
   itens: ItemCarrinho[];
+  /** Desconto no total (excludente com o desconto por produto). */
+  descontoVenda?: DescontoInformado | null;
   formaPagamento: FormaPagamento;
   funcionarioId: string;
   funcionarioNome: string;
@@ -38,7 +42,12 @@ export async function registrarVendaLocal(dados: DadosVendaLocal): Promise<Resul
     dispositivo,
   });
 
-  const totalCentavos = totalEmCentavos(dados.itens);
+  const calculo = calcularVenda(dados.itens, dados.descontoVenda);
+  if (calculo.erros.length > 0) {
+    // Mesma regra do servidor: exclusividade, limites e total > 0. A venda não é salva nem entra na fila.
+    return { sucesso: false, erro: calculo.erros[0].mensagem };
+  }
+  const totalCentavos = calculo.total_centavos;
   const total = totalCentavos / 100;
   const criado_em = new Date().toISOString();
   const pagamentos: PagamentoVenda[] =
@@ -56,15 +65,22 @@ export async function registrarVendaLocal(dados: DadosVendaLocal): Promise<Resul
     status: "pendente_sincronizacao",
     cancelada: false,
     criado_em,
+    subtotal: calculo.subtotal_centavos / 100,
+    desconto_modo: calculo.modo,
+    desconto_venda: calculo.desconto_venda_informado,
+    desconto_total: calculo.desconto_total_centavos / 100,
   };
 
-  const itensLocais: ItemVendaLocal[] = dados.itens.map((i) => ({
+  const itensLocais: ItemVendaLocal[] = dados.itens.map((i, idx) => ({
     id: gerarUuid(),
     venda_id: vendaId,
     produto_id: i.produto_id,
     produto_nome: i.nome,
     quantidade: i.quantidade,
     preco_unitario: i.preco_unitario,
+    desconto: calculo.linhas[idx].informado,
+    desconto_unitario: calculo.linhas[idx].desconto_unitario_centavos / 100,
+    preco_final: calculo.linhas[idx].preco_final_centavos / 100,
   }));
 
   try {
@@ -111,7 +127,7 @@ export async function registrarVendaLocal(dados: DadosVendaLocal): Promise<Resul
 
     await db.transaction(
       "rw",
-      [db.vendas_locais, db.itens_venda_locais, db.estoque_local, db.fila_sincronizacao, db.carrinho_local, db.movimentos_caixa_locais],
+      [db.vendas_locais, db.itens_venda_locais, db.estoque_local, db.fila_sincronizacao, db.carrinho_local, db.movimentos_caixa_locais, db.configuracoes_local],
       async () => {
         await db.vendas_locais.put(venda);
         await db.movimentos_caixa_locais.bulkPut(movimentos);
@@ -131,16 +147,19 @@ export async function registrarVendaLocal(dados: DadosVendaLocal): Promise<Resul
           funcionario_id: dados.funcionarioId,
           forma_pagamento: formaVenda,
           total,
+          desconto_modo: calculo.modo,
+          desconto_venda: calculo.desconto_venda_informado,
           caixa_id: caixa.id,
           pagamentos,
           criado_em,
           origem: estaOnline() ? ("online" as const) : ("offline" as const),
           dispositivo,
           terminal,
-          itens: dados.itens.map((i) => ({
+          itens: dados.itens.map((i, idx) => ({
             produto_id: i.produto_id,
             quantidade: i.quantidade,
             preco_unitario: i.preco_unitario,
+            desconto: calculo.linhas[idx].informado,
           })),
           cliente_id: dados.clienteId ?? null,
         };
@@ -157,6 +176,7 @@ export async function registrarVendaLocal(dados: DadosVendaLocal): Promise<Resul
         });
 
         await db.carrinho_local.clear();
+        await db.configuracoes_local.delete(CHAVE_DESCONTO_VENDA);
       }
     );
 

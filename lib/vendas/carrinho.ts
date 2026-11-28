@@ -1,8 +1,13 @@
+import { calcularVenda, type DescontoInformado } from "./desconto";
+
 export interface ItemCarrinho {
   produto_id: string;
   nome: string;
+  /** Preço ORIGINAL (cadastro). O desconto nunca altera este campo. */
   preco_unitario: number;
   quantidade: number;
+  /** Desconto por produto (por unidade). Ausente/null = sem desconto. Excludente com o desconto no total. */
+  desconto?: DescontoInformado | null;
 }
 
 export function adicionarItem(
@@ -34,6 +39,7 @@ export function alterarQuantidade(
   return carrinho.map((i) => (i.produto_id === produtoId ? { ...i, quantidade } : i));
 }
 
-export function calcularTotal(carrinho: ItemCarrinho[]): number {
-  return carrinho.reduce((soma, item) => soma + item.preco_unitario * item.quantidade, 0);
+/** Total final em reais (com descontos), calculado em centavos inteiros. */
+export function calcularTotal(carrinho: ItemCarrinho[], descontoVenda?: DescontoInformado | null): number {
+  return calcularVenda(carrinho, descontoVenda).total_centavos / 100;
 }

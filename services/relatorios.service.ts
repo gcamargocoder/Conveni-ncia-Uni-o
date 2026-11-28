@@ -78,7 +78,16 @@ export interface VendaDetalhada {
   caixa_id: string | null;
   terminal_id: string | null;
   terminal_papel: string | null;
-  itens: { produto: string; quantidade: number; preco_unitario: number; subtotal_centavos: number }[];
+  /** Soma dos itens SEM desconto (vendas antigas: igual ao total). */
+  subtotal_centavos: number;
+  /** Desconto efetivo total (0 = sem desconto) e a modalidade: "ITEM" (por produto) ou "SALE" (no total). Nunca os dois. */
+  desconto_centavos: number;
+  desconto_modo: "NONE" | "ITEM" | "SALE";
+  /** Só SALE: como o operador informou ("valor" | "percentual") e o número digitado. */
+  desconto_tipo: "valor" | "percentual" | null;
+  desconto_informado: number | null;
+  /** `preco_unitario` = preço COBRADO por unidade; `preco_original`/`desconto_unitario_centavos` = snapshot do desconto do produto. */
+  itens: { produto: string; quantidade: number; preco_unitario: number; preco_original: number; desconto_unitario_centavos: number; subtotal_centavos: number }[];
   /** Uma linha por forma de pagamento; a soma é o total da venda (sem duplicar pagamento misto). */
   pagamentos: PagamentoDaVenda[];
   /** true = venda sem lançamento de caixa (legada): o pagamento foi inferido do cabeçalho da venda. */
@@ -117,7 +126,13 @@ interface LinhaBruta {
   forma_pagamento: string;
   cancelada: boolean;
   funcionario: { nome: string };
-  itens: { quantidade: number; preco_unitario: number; produto: { nome: string } }[];
+  /** Descontos: opcionais para aceitar linhas antigas (sem desconto). */
+  subtotal?: number | null;
+  desconto?: number | null;
+  desconto_modo?: string | null;
+  desconto_tipo?: string | null;
+  desconto_informado?: number | null;
+  itens: { quantidade: number; preco_unitario: number; preco_original?: number | null; desconto_unitario?: number | null; produto: { nome: string } }[];
   movimentos_caixa: { forma_pagamento: string; valor_centavos: number; ordem: number | null; caixa_id: string; caixa: { terminal_id: string; terminal_papel: string | null } }[];
 }
 
@@ -137,6 +152,11 @@ export function paraVendaDetalhada(l: LinhaBruta): VendaDetalhada {
     created_at: horarioDaVenda({ created_at: l.created_at, ocorrido_em: l.ocorrido_em }).toISOString(),
     total: l.total,
     total_centavos,
+    subtotal_centavos: l.subtotal == null ? total_centavos : emCentavos(Number(l.subtotal)),
+    desconto_centavos: l.desconto == null ? 0 : emCentavos(Number(l.desconto)),
+    desconto_modo: l.desconto_modo === "ITEM" || l.desconto_modo === "SALE" ? l.desconto_modo : "NONE",
+    desconto_tipo: l.desconto_tipo === "valor" || l.desconto_tipo === "percentual" ? l.desconto_tipo : null,
+    desconto_informado: l.desconto_informado == null ? null : Number(l.desconto_informado),
     forma_pagamento: l.forma_pagamento,
     cancelada: l.cancelada,
     funcionario_nome: l.funcionario.nome,
@@ -147,6 +167,8 @@ export function paraVendaDetalhada(l: LinhaBruta): VendaDetalhada {
       produto: i.produto.nome,
       quantidade: i.quantidade,
       preco_unitario: i.preco_unitario,
+      preco_original: i.preco_original == null ? i.preco_unitario : Number(i.preco_original),
+      desconto_unitario_centavos: i.desconto_unitario == null ? 0 : emCentavos(Number(i.desconto_unitario)),
       subtotal_centavos: Math.round(i.quantidade * i.preco_unitario * 100),
     })),
     pagamentos,
@@ -166,10 +188,15 @@ export async function listarVendasDetalhadas(filtro: FiltroVendas, limite = LIMI
           created_at: true,
           ocorrido_em: true,
           total: true,
+          subtotal: true,
+          desconto: true,
+          desconto_modo: true,
+          desconto_tipo: true,
+          desconto_informado: true,
           forma_pagamento: true,
           cancelada: true,
           funcionario: { select: { nome: true } },
-          itens: { select: { quantidade: true, preco_unitario: true, produto: { select: { nome: true } } } },
+          itens: { select: { quantidade: true, preco_unitario: true, preco_original: true, desconto_unitario: true, produto: { select: { nome: true } } } },
           movimentos_caixa: {
             where: { tipo: "venda" },
             select: { forma_pagamento: true, valor_centavos: true, ordem: true, caixa_id: true, caixa: { select: { terminal_id: true, terminal_papel: true } } },

@@ -2,13 +2,24 @@
 
 import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
-import { Banknote, Smartphone, CreditCard, Landmark, HandCoins, ShoppingCart, User, X, Search, Split, Lock } from "lucide-react";
+import { Banknote, Smartphone, CreditCard, Landmark, HandCoins, ShoppingCart, User, X, Search, Split, Lock, BadgePercent } from "lucide-react";
 import { Alert } from "@/components/ui/Alert";
 import { StatusCaixaBadge } from "@/components/caixa/StatusCaixaBadge";
 import { CamposCartao, CARTAO_VAZIO, PagamentoDividido, cartaoParaDados, pagamentosDasLinhas, type CartaoForm, type LinhaPagamento } from "@/components/pdv/PagamentoDividido";
 import { useCaixaLocal } from "@/hooks/useCaixaLocal";
 import { formatarCentavos } from "@/lib/caixa/calculo";
-import { totalEmCentavos } from "@/lib/vendas/validacao-sincronizacao";
+import {
+  aplicarDescontoItem,
+  aplicarDescontoVenda,
+  calcularVenda,
+  moedaCentavos,
+  removerDescontoItem,
+  removerDescontosDosItens,
+  MENSAGEM_BLOQUEIO_ITEM,
+  MENSAGEM_BLOQUEIO_VENDA,
+  type DescontoInformado,
+} from "@/lib/vendas/desconto";
+import { DescontoModal } from "@/components/pdv/DescontoModal";
 import { validarPagamentosVenda, type PagamentoVenda } from "@/lib/caixa/validacao";
 import { statusDoCaixaLocal } from "@/services/offline/caixa-local.service";
 import { ProdutoBusca } from "@/components/pdv/ProdutoBusca";
@@ -23,10 +34,16 @@ import { Input } from "@/components/ui/Input";
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { useToast } from "@/components/ui/ToastProvider";
-import { ItemCarrinho, adicionarItem, removerItem, alterarQuantidade, calcularTotal } from "@/lib/vendas/carrinho";
+import { ItemCarrinho, adicionarItem, removerItem, alterarQuantidade } from "@/lib/vendas/carrinho";
 import { registrarVendaLocal } from "@/services/offline/vendas-local.service";
 import { processarFilaSincronizacao } from "@/services/offline/worker-sincronizacao.service";
-import { salvarCarrinhoLocal, carregarCarrinhoLocal, limparCarrinhoLocal } from "@/services/offline/carrinho-local.service";
+import {
+  salvarCarrinhoLocal,
+  carregarCarrinhoLocal,
+  limparCarrinhoLocal,
+  salvarDescontoVendaLocal,
+  carregarDescontoVendaLocal,
+} from "@/services/offline/carrinho-local.service";
 import { obterEstoqueLocalPorProduto } from "@/services/offline/estoque-local.service";
 import { registrarEventoAuditoriaLocal } from "@/services/offline/auditoria-local.service";
 import { validarPinParaVenda } from "@/services/offline/pin-venda.service";
@@ -59,28 +76,40 @@ export function PDVClient() {
   const [dividir, setDividir] = useState(false);
   const [linhas, setLinhas] = useState<LinhaPagamento[]>([]);
   const [cartaoUnico, setCartaoUnico] = useState<CartaoForm>(CARTAO_VAZIO);
+  const [descontoVenda, setDescontoVenda] = useState<DescontoInformado | null>(null);
+  const [descontoItemId, setDescontoItemId] = useState<string | null>(null);
+  const [editandoDescontoVenda, setEditandoDescontoVenda] = useState(false);
+  const [confirmandoRemocaoDescontos, setConfirmandoRemocaoDescontos] = useState(false);
   const carregouCarrinhoInicial = useRef(false);
   const { mostrar } = useToast();
   const estadoCaixa = useCaixaLocal();
   const caixaAberto = estadoCaixa.caixa;
   const caixaBloqueado = !caixaAberto || Boolean(caixaAberto.conflito);
 
-  const total = calcularTotal(carrinho);
-  const totalCentavos = totalEmCentavos(carrinho);
+  // Descontos: a modalidade ativa é DERIVADA do carrinho (nunca guardada à parte) e tudo é calculado em centavos inteiros.
+  const calculo = calcularVenda(carrinho, descontoVenda);
+  const modoDesconto = calculo.modo;
+  const total = calculo.total_centavos / 100;
+  const totalCentavos = calculo.total_centavos;
+  const erroDesconto = carrinho.length > 0 ? calculo.erros[0]?.mensagem ?? null : null;
   // Pagamento da venda: uma forma com o total, ou o pagamento dividido (cada forma individualmente).
   const pagamentosVenda: PagamentoVenda[] | null = dividir
     ? pagamentosDasLinhas(linhas)
     : [{ forma: formaPagamento, valor_centavos: totalCentavos, cartao: cartaoParaDados(formaPagamento, cartaoUnico) }];
   const errosPagamento = pagamentosVenda ? validarPagamentosVenda(pagamentosVenda, totalCentavos) : ["Informe o valor de cada forma de pagamento."];
   const pagamentoInvalido = carrinho.length > 0 && errosPagamento.length > 0;
+  const descontoInvalido = erroDesconto !== null;
   const temFiado = pagamentosVenda?.some((p) => p.forma === "fiado") ?? false;
   const fiadoSemCliente = temFiado && !clienteSelecionado;
   const valorRecebidoNumero = Number(valorRecebido.replace(",", ".")) || 0;
   const troco = valorRecebidoNumero - total;
 
   useEffect(() => {
-    carregarCarrinhoLocal().then((itens) => {
-      if (itens.length > 0) setCarrinho(itens);
+    Promise.all([carregarCarrinhoLocal(), carregarDescontoVendaLocal()]).then(([itens, desconto]) => {
+      if (itens.length > 0) {
+        setCarrinho(itens);
+        setDescontoVenda(desconto);
+      }
       carregouCarrinhoInicial.current = true;
     });
   }, []);
@@ -89,6 +118,52 @@ export function PDVClient() {
     if (!carregouCarrinhoInicial.current) return;
     salvarCarrinhoLocal(carrinho);
   }, [carrinho]);
+
+  useEffect(() => {
+    if (!carregouCarrinhoInicial.current) return;
+    salvarDescontoVendaLocal(descontoVenda);
+  }, [descontoVenda]);
+
+  // Sem itens não existe desconto: nada de desconto residual numa venda vazia.
+  useEffect(() => {
+    if (carregouCarrinhoInicial.current && carrinho.length === 0 && descontoVenda) setDescontoVenda(null);
+  }, [carrinho.length, descontoVenda]);
+
+  function aplicarDescontoDoItem(produtoId: string, desconto: DescontoInformado) {
+    const r = aplicarDescontoItem(carrinho, descontoVenda, produtoId, desconto);
+    if (!r.ok) {
+      mostrar("danger", r.erro);
+      return;
+    }
+    setCarrinho(r.valor);
+    setDescontoItemId(null);
+    registrarEventoAuditoriaLocal("desconto_aplicado", { detalhes: `produto ${produtoId}: ${desconto.tipo} ${desconto.valor}` });
+  }
+
+  function removerDescontoDoItem(produtoId: string) {
+    setCarrinho((c) => removerDescontoItem(c, produtoId));
+    setDescontoItemId(null);
+    registrarEventoAuditoriaLocal("desconto_removido", { detalhes: `produto ${produtoId}` });
+  }
+
+  function aplicarDescontoNoTotal(desconto: DescontoInformado) {
+    const r = aplicarDescontoVenda(carrinho, desconto);
+    if (!r.ok) {
+      mostrar("danger", r.erro);
+      return;
+    }
+    setDescontoVenda(r.valor);
+    setEditandoDescontoVenda(false);
+    registrarEventoAuditoriaLocal("desconto_aplicado", { detalhes: `total: ${desconto.tipo} ${desconto.valor}` });
+  }
+
+  function removerTodosOsDescontos() {
+    setCarrinho((c) => removerDescontosDosItens(c));
+    setDescontoVenda(null);
+    setEditandoDescontoVenda(false);
+    setConfirmandoRemocaoDescontos(false);
+    registrarEventoAuditoriaLocal("desconto_removido", { detalhes: `todos (modalidade ${modoDesconto})` });
+  }
 
   function alternarDivisao() {
     if (!dividir) {
@@ -125,9 +200,11 @@ export function PDVClient() {
       throw new Error(auth.erro ?? "PIN inválido.");
     }
 
+    if (calculo.erros.length > 0) throw new Error(calculo.erros[0].mensagem);
     if (!pagamentosVenda || errosPagamento.length > 0) throw new Error(errosPagamento[0] ?? "Pagamento inválido.");
     const resultado = await registrarVendaLocal({
       itens: carrinho,
+      descontoVenda,
       formaPagamento: pagamentosVenda.length > 1 ? pagamentosVenda[0].forma : formaPagamento,
       pagamentos: pagamentosVenda,
       funcionarioId: auth.funcionario.id,
@@ -143,6 +220,11 @@ export function PDVClient() {
       id: resultado.vendaId,
       created_at: new Date().toISOString(),
       total,
+      subtotal: calculo.subtotal_centavos / 100,
+      desconto: calculo.modo === "NONE" ? null : calculo.desconto_total_centavos / 100,
+      desconto_modo: calculo.modo,
+      desconto_tipo: calculo.desconto_venda_informado?.tipo ?? null,
+      desconto_informado: calculo.desconto_venda_informado?.valor ?? null,
       forma_pagamento: pagamentosVenda.length > 1 ? "misto" : pagamentosVenda[0].forma,
       pagamentos: pagamentosVenda.length > 1 ? pagamentosVenda.map((p) => ({ forma: p.forma, valor: p.valor_centavos / 100 })) : undefined,
       cancelada: false,
@@ -151,13 +233,17 @@ export function PDVClient() {
       cliente_telefone: clienteSelecionado?.telefone ?? null,
       valor_recebido: formaPagamento === "dinheiro" && valorRecebido ? valorRecebidoNumero : null,
       troco: formaPagamento === "dinheiro" && valorRecebido ? troco : null,
-      itens: carrinho.map((i) => ({
+      itens: carrinho.map((i, idx) => ({
         produto_nome: i.nome,
         quantidade: i.quantidade,
-        preco_unitario: i.preco_unitario,
+        // Recibo: preco_unitario = preço cobrado; preco_original/desconto_unitario mostram o desconto do produto.
+        preco_unitario: calculo.linhas[idx].preco_final_centavos / 100,
+        preco_original: i.preco_unitario,
+        desconto_unitario: calculo.linhas[idx].desconto_unitario_centavos / 100,
       })),
     });
     setCarrinho([]);
+    setDescontoVenda(null);
     setClienteSelecionado(null);
     setFormaPagamento("dinheiro");
     setValorRecebido("");
@@ -172,6 +258,7 @@ export function PDVClient() {
   async function confirmarCancelamento() {
     await limparCarrinhoLocal();
     setCarrinho([]);
+    setDescontoVenda(null);
     setClienteSelecionado(null);
     setFormaPagamento("dinheiro");
     setValorRecebido("");
@@ -328,6 +415,8 @@ export function PDVClient() {
               itens={carrinho}
               onAlterarQuantidade={aoAlterarQuantidadeNoCarrinho}
               onRemover={(id) => setCarrinho((c) => removerItem(c, id))}
+              modoDesconto={modoDesconto}
+              onDesconto={setDescontoItemId}
             />
           </Card>
         </div>
@@ -339,9 +428,60 @@ export function PDVClient() {
               <h2 className="text-sm font-semibold text-slate-700">Resumo da venda</h2>
             </div>
 
-            <div className="flex items-baseline justify-between border-y border-slate-100 py-4">
-              <span className="text-slate-500 text-sm">Total</span>
-              <span className="text-3xl font-bold text-slate-900 tabular-nums">R$ {total.toFixed(2)}</span>
+            <div className="flex flex-col gap-2 border-y border-slate-100 py-4">
+              {modoDesconto !== "NONE" && (
+                <>
+                  <div className="flex items-baseline justify-between text-sm">
+                    <span className="text-slate-500">Subtotal original</span>
+                    <span className="tabular-nums text-slate-700">{moedaCentavos(calculo.subtotal_centavos)}</span>
+                  </div>
+                  <div className="flex items-baseline justify-between text-sm text-success-700">
+                    <span>{modoDesconto === "ITEM" ? "Descontos nos produtos" : "Desconto no total"}</span>
+                    <span className="tabular-nums font-semibold">− {moedaCentavos(calculo.desconto_total_centavos)}</span>
+                  </div>
+                </>
+              )}
+              <div className="flex items-baseline justify-between">
+                <span className="text-slate-500 text-sm">Total</span>
+                <span className="text-3xl font-bold text-slate-900 tabular-nums">R$ {total.toFixed(2)}</span>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2" data-testid="area-desconto">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-medium text-slate-500">Desconto</p>
+                <span
+                  className={`text-[11px] font-semibold rounded-full px-2 py-0.5 ${
+                    modoDesconto === "NONE" ? "bg-slate-100 text-slate-500" : "bg-success-50 text-success-700"
+                  }`}
+                >
+                  {modoDesconto === "NONE" ? "Sem desconto" : modoDesconto === "ITEM" ? "Por produto" : "No total"}
+                </span>
+              </div>
+              <Button
+                variante="secondary"
+                tamanho="sm"
+                disabled={carrinho.length === 0 || modoDesconto === "ITEM"}
+                onClick={() => setEditandoDescontoVenda(true)}
+              >
+                <BadgePercent className="w-3.5 h-3.5 text-brand-600" />
+                {modoDesconto === "SALE" ? "Editar desconto no total" : "Desconto no total"}
+              </Button>
+              {modoDesconto === "ITEM" && <p className="text-xs text-slate-500">{MENSAGEM_BLOQUEIO_ITEM}</p>}
+              {modoDesconto === "SALE" && <p className="text-xs text-slate-500">{MENSAGEM_BLOQUEIO_VENDA}</p>}
+              {modoDesconto === "NONE" && carrinho.length > 0 && (
+                <p className="text-xs text-slate-500">Desconto em um produto: use o botão &quot;Desc.&quot; na linha do item. Os dois tipos não podem ser combinados.</p>
+              )}
+              {modoDesconto !== "NONE" && (
+                <button className="self-start text-xs font-semibold text-danger-600 underline" onClick={() => setConfirmandoRemocaoDescontos(true)}>
+                  Remover {modoDesconto === "ITEM" ? "descontos dos produtos" : "desconto no total"}
+                </button>
+              )}
+              {erroDesconto && (
+                <Alert variante="danger" titulo="Corrija o desconto antes de finalizar">
+                  {erroDesconto}
+                </Alert>
+              )}
             </div>
 
             <div>
@@ -405,7 +545,7 @@ export function PDVClient() {
             <Button
               tamanho="lg"
               larguraTotal
-              disabled={carrinho.length === 0 || fiadoSemCliente || caixaBloqueado || pagamentoInvalido}
+              disabled={carrinho.length === 0 || fiadoSemCliente || caixaBloqueado || pagamentoInvalido || descontoInvalido}
               onClick={() => setPedindoPin(true)}
             >
               Finalizar venda
@@ -441,6 +581,63 @@ export function PDVClient() {
         }
       >
         Os itens do carrinho serão perdidos. Esta ação não pode ser desfeita.
+      </Modal>
+
+      {descontoItemId &&
+        (() => {
+          const idx = carrinho.findIndex((i) => i.produto_id === descontoItemId);
+          const item = carrinho[idx];
+          if (!item) return null;
+          return (
+            <DescontoModal
+              key={descontoItemId}
+              titulo="Desconto no produto"
+              escopo="item"
+              nomeProduto={item.nome}
+              baseCentavos={calculo.linhas[idx].preco_original_centavos}
+              quantidade={item.quantidade}
+              inicial={item.desconto ?? null}
+              onAplicar={(d) => aplicarDescontoDoItem(descontoItemId, d)}
+              onRemover={() => removerDescontoDoItem(descontoItemId)}
+              onFechar={() => setDescontoItemId(null)}
+            />
+          );
+        })()}
+
+      {editandoDescontoVenda && (
+        <DescontoModal
+          titulo="Desconto no total da venda"
+          escopo="venda"
+          baseCentavos={calculo.subtotal_centavos}
+          inicial={descontoVenda}
+          onAplicar={aplicarDescontoNoTotal}
+          onRemover={() => {
+            setDescontoVenda(null);
+            setEditandoDescontoVenda(false);
+            registrarEventoAuditoriaLocal("desconto_removido", { detalhes: "total" });
+          }}
+          onFechar={() => setEditandoDescontoVenda(false)}
+        />
+      )}
+
+      <Modal
+        aberto={confirmandoRemocaoDescontos}
+        titulo="Remover descontos?"
+        onFechar={() => setConfirmandoRemocaoDescontos(false)}
+        rodape={
+          <>
+            <Button variante="secondary" tamanho="sm" onClick={() => setConfirmandoRemocaoDescontos(false)}>
+              Manter descontos
+            </Button>
+            <Button variante="danger" tamanho="sm" onClick={removerTodosOsDescontos}>
+              Remover descontos
+            </Button>
+          </>
+        }
+      >
+        {modoDesconto === "ITEM"
+          ? "Os descontos de todos os produtos serão removidos e os preços originais voltam. Só depois disso é possível usar o desconto no total."
+          : "O desconto no total será removido e o total volta ao subtotal original. Só depois disso é possível dar desconto em um produto."}
       </Modal>
 
       <EstoqueInsuficienteModal

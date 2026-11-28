@@ -31,8 +31,16 @@ function ConteudoCupom({ venda }: ConteudoCupomProps) {
   const horaFormatada = formatarHora(data);
   const numeroVenda = venda.id.slice(0, 8).toUpperCase();
 
-  const subtotal = venda.itens.reduce((s, i) => s + i.quantidade * i.preco_unitario, 0);
+  // Subtotal = soma dos itens SEM desconto. Vendas antigas não têm preco_original/subtotal: valem o preço cobrado.
+  const subtotal = venda.subtotal ?? Math.round(venda.itens.reduce((s, i) => s + i.quantidade * (i.preco_original ?? i.preco_unitario) * 100, 0)) / 100;
   const desconto = venda.desconto ?? 0;
+  const modo = venda.desconto_modo ?? (desconto > 0 ? "SALE" : "NONE");
+  const rotuloDesconto =
+    modo === "ITEM"
+      ? "Descontos nos produtos"
+      : venda.desconto_tipo === "percentual" && venda.desconto_informado
+        ? `Desconto no total (${String(venda.desconto_informado).replace(".", ",")}%)`
+        : "Desconto no total";
 
   const mostrarCliente = !!venda.cliente_nome;
 
@@ -82,17 +90,27 @@ function ConteudoCupom({ venda }: ConteudoCupomProps) {
 
       <p className="text-xs font-bold mb-1.5">PRODUTOS</p>
       <div className="flex flex-col gap-2.5">
-        {venda.itens.map((item, i) => (
-          <div key={i}>
-            <p className="font-semibold leading-snug break-words">{item.produto_nome}</p>
-            <div className="flex justify-between text-xs pl-2 mt-0.5">
-              <span>
-                {item.quantidade} x R$ {item.preco_unitario.toFixed(2)}
-              </span>
-              <span className="font-semibold">R$ {(item.quantidade * item.preco_unitario).toFixed(2)}</span>
+        {venda.itens.map((item, i) => {
+          const descUnit = item.desconto_unitario ?? 0;
+          const original = item.preco_original ?? item.preco_unitario + descUnit;
+          return (
+            <div key={i}>
+              <p className="font-semibold leading-snug break-words">{item.produto_nome}</p>
+              <div className="flex justify-between text-xs pl-2 mt-0.5">
+                <span>
+                  {item.quantidade} x R$ {original.toFixed(2)}
+                </span>
+                <span className="font-semibold">R$ {(Math.round(item.quantidade * item.preco_unitario * 100) / 100).toFixed(2)}</span>
+              </div>
+              {descUnit > 0 && (
+                <div className="flex justify-between text-xs pl-2">
+                  <span>Desconto: - R$ {descUnit.toFixed(2)} / un</span>
+                  <span>Final: R$ {item.preco_unitario.toFixed(2)} / un</span>
+                </div>
+              )}
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       <div className="border-t-2 border-dashed border-black my-2" />
@@ -104,7 +122,7 @@ function ConteudoCupom({ venda }: ConteudoCupomProps) {
         </div>
         {desconto > 0 && (
           <div className="flex justify-between text-sm">
-            <span className="font-medium">Desconto</span>
+            <span className="font-medium">{rotuloDesconto}</span>
             <span>- R$ {desconto.toFixed(2)}</span>
           </div>
         )}

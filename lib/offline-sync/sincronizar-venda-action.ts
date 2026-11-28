@@ -4,11 +4,16 @@ import { verificarAcesso } from "@/lib/auth/servidor";
 import { processarVendaRecebida } from "@/services/vendas-sincronizadas.service";
 import { FormaPagamento } from "@/types/venda";
 import type { PagamentoVenda } from "@/lib/caixa/validacao";
+import type { DescontoInformado, ModoDesconto } from "@/lib/vendas/desconto";
 
 export interface PayloadVendaFila {
   funcionario_id: string;
   forma_pagamento: FormaPagamento | "misto";
+  /** Total FINAL (com desconto); o servidor recalcula e confere. */
   total: number;
+  /** Modalidade de desconto (NONE | ITEM | SALE) e desconto no total. Campos opcionais: filas antigas não os têm. */
+  desconto_modo?: ModoDesconto;
+  desconto_venda?: DescontoInformado | null;
   /** Caixa (terminal) da venda e o detalhe de cada forma de pagamento (pagamento dividido). */
   caixa_id?: string | null;
   pagamentos?: PagamentoVenda[];
@@ -16,7 +21,8 @@ export interface PayloadVendaFila {
   origem?: "online" | "offline";
   dispositivo?: string;
   terminal?: string;
-  itens: { produto_id: string; quantidade: number; preco_unitario: number }[];
+  /** `preco_unitario` = preço ORIGINAL; `desconto` = desconto por produto (por unidade), opcional. */
+  itens: { produto_id: string; quantidade: number; preco_unitario: number; desconto?: DescontoInformado | null }[];
   cliente_id?: string | null;
 }
 
