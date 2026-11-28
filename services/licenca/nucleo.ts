@@ -1,9 +1,9 @@
 import { Prisma } from "@prisma/client";
-import type { Assinatura, Cobranca, Contrato, Plano } from "@prisma/client";
+import type { Assinatura, Cobranca, Contrato, LicencaCortesia, Plano } from "@prisma/client";
 import { prisma } from "../prisma/client";
 import { hojeLocal } from "@/lib/utils/fuso";
 import { avaliarLicenca, type EntradaPolitica, type ResultadoPolitica, type ConfigPolitica } from "@/lib/licenca/politica";
-import { notificacoesDevidas, type NotificacaoDevida } from "@/lib/licenca/notificacoes";
+import { notificacoesDevidas, type ContextoNotificacao, type NotificacaoDevida } from "@/lib/licenca/notificacoes";
 import { VALIDADE_CONCILIACAO_MS, configAsaas } from "@/lib/licenca/config";
 
 /** Núcleo do licenciamento: leitura do contexto, avaliação pela política e persistência (sob trava) do estado. */
@@ -19,6 +19,7 @@ export interface ContextoLicenca {
   plano: Plano;
   contratos: Contrato[];
   cobrancas: Cobranca[];
+  cortesias: LicencaCortesia[];
 }
 
 const ENCERRADOS = ["CANCELADA", "ENCERRADA"];
@@ -35,12 +36,13 @@ export async function carregarContexto(c: Cliente, organizacaoId: string): Promi
 export async function carregarContextoDaAssinatura(c: Cliente, assinaturaId: string): Promise<ContextoLicenca | null> {
   const assinatura = await c.assinatura.findUnique({ where: { id: assinaturaId }, include: { plano: true } });
   if (!assinatura) return null;
-  const [contratos, cobrancas] = await Promise.all([
+  const [contratos, cobrancas, cortesias] = await Promise.all([
     c.contrato.findMany({ where: { assinatura_id: assinaturaId }, orderBy: { ciclo_numero: "asc" } }),
     c.cobranca.findMany({ where: { assinatura_id: assinaturaId }, orderBy: [{ vencimento: "asc" }, { numero_parcela: "asc" }] }),
+    c.licencaCortesia.findMany({ where: { assinatura_id: assinaturaId }, orderBy: { created_at: "asc" } }),
   ]);
   const { plano, ...resto } = assinatura;
-  return { assinatura: resto as Assinatura, plano, contratos, cobrancas };
+  return { assinatura: resto as Assinatura, plano, contratos, cobrancas, cortesias };
 }
 
 /** Contrato em vigor hoje: o de maior ciclo que já começou; senão o primeiro (ainda por começar). */
@@ -50,8 +52,12 @@ export function contratoVigente(contratos: Contrato[], hoje: string): Contrato |
   return comecou.length > 0 ? comecou[comecou.length - 1] : contratos[0];
 }
 
-export function configDoPlano(plano: Plano): Partial<ConfigPolitica> {
-  return { diasAvisoAtraso: plano.dias_aviso_atraso, diasSuspensao: plano.dias_suspensao };
+/**
+ * A tolerância de 7 dias corridos é regra comercial FIXA (lib/licenca/politica.ts), igual para os dois planos.
+ * As colunas planos.dias_aviso_atraso / dias_suspensao (regra antiga 5/10) ficam apenas por compatibilidade e NÃO são lidas.
+ */
+export function configDoPlano(_plano: Plano): Partial<ConfigPolitica> {
+  return {};
 }
 
 /** null = não se aplica (sem Asaas configurado ou sem vínculo); true/false = há vínculo e a conciliação recente deu/não deu certo. */
@@ -86,6 +92,7 @@ export function montarEntrada(ctx: ContextoLicenca, hoje: string, agora: Date): 
       .map((c) => ({ id: c.id, numero_parcela: c.numero_parcela, vencimento: iso(c.vencimento), status: c.status as "PENDENTE" | "CONFIRMADA" | "RECUSADA" | "ESTORNADA" | "CANCELADA" })),
     cancelamentoEfetivoEm: a.cancelamento_efetivo_em ? iso(a.cancelamento_efetivo_em) : null,
     override,
+    cortesias: ctx.cortesias.map((x) => ({ cobranca_id: x.cobranca_id, limite: iso(x.limite_resultante) })),
     conciliacaoRecente: conciliacaoRecente(ctx, agora),
     config: configDoPlano(ctx.plano),
   };
@@ -96,6 +103,17 @@ export function statusDoContrato(c: Contrato, cobrancas: Cobranca[], hoje: strin
   if (c.status === "CANCELADO") return "CANCELADO";
   if (c.tipo === "ANUAL" && c.fim && hoje >= iso(c.fim)) return "ENCERRADO";
   return cobrancas.some((x) => x.contrato_id === c.id && x.status === "CONFIRMADA") ? "ATIVO" : "AGUARDANDO_PAGAMENTO";
+}
+
+/** Dados que as notificações precisam além do estado: cobrança em aberto e nome da empresa. */
+export function contextoNotificacao(ctx: ContextoLicenca, contrato: Contrato, r: ResultadoPolitica, organizacao?: string): ContextoNotificacao {
+  const cob = r.cobrancaEmAbertoId ? ctx.cobrancas.find((c) => c.id === r.cobrancaEmAbertoId) : undefined;
+  return {
+    contratoId: contrato.id,
+    contratoTipo: contrato.tipo as "ANUAL" | "MENSAL",
+    organizacao,
+    cobranca: cob ? { numero_parcela: cob.numero_parcela, vencimento: iso(cob.vencimento), valor_centavos: cob.valor_centavos, status: cob.status } : null,
+  };
 }
 
 export interface AvaliacaoLicenca {
@@ -158,6 +176,7 @@ export async function criarNotificacoes(c: Cliente, ctx: Pick<ContextoLicenca, "
       severidade: n.severidade,
       titulo: n.titulo,
       mensagem: n.mensagem,
+      destino: n.destino ?? "CLIENTE",
       email_status: "NAO_CONFIGURADO", // sem provedor de e-mail configurado: nunca fingimos o envio
     })),
     skipDuplicates: true,
@@ -207,12 +226,15 @@ export async function persistirAvaliacao(assinaturaId: string, origem: OrigemHis
             chave: `reativ:${assinaturaId}:${av.hoje}`,
             severidade: "INFO",
             titulo: "Acesso reativado",
-            mensagem: "O pagamento foi confirmado e o acesso ao sistema foi liberado novamente.",
+            mensagem: r.cortesiaVigente
+              ? `O acesso foi liberado por um prazo adicional de cortesia até ${r.cortesiaAte}. A parcela continua pendente: regularize o pagamento.`
+              : "O pagamento foi confirmado e o acesso ao sistema foi liberado novamente.",
           },
         ]);
       }
     }
-    await criarNotificacoes(tx, ctx, notificacoesDevidas(r, { contratoId: av.contrato.id, contratoTipo: av.contrato.tipo as "ANUAL" | "MENSAL" }));
+    const org = r.cobrancaEmAbertoId ? await tx.organizacao.findUnique({ where: { id: ctx.assinatura.organizacao_id }, select: { nome: true } }) : null;
+    await criarNotificacoes(tx, ctx, notificacoesDevidas(r, contextoNotificacao(ctx, av.contrato, r, org?.nome)));
     return { ...av, contexto: (await carregarContextoDaAssinatura(tx, assinaturaId))! };
   });
 }
@@ -221,7 +243,7 @@ async function precisaPersistir(ctx: ContextoLicenca, av: AvaliacaoLicenca): Pro
   const r = av.resultado!;
   if (ctx.assinatura.estado !== r.estado) return true;
   if (ctx.contratos.some((c) => statusDoContrato(c, ctx.cobrancas, av.hoje) !== c.status)) return true;
-  const devidas = notificacoesDevidas(r, { contratoId: av.contrato!.id, contratoTipo: av.contrato!.tipo as "ANUAL" | "MENSAL" });
+  const devidas = notificacoesDevidas(r, contextoNotificacao(ctx, av.contrato!, r));
   if (devidas.length === 0) return false;
   // Consulta barata: só abre transação se alguma notificação ainda não existe.
   const existentes = await prisma.licencaNotificacao.count({ where: { assinatura_id: ctx.assinatura.id, chave: { in: devidas.map((d) => d.chave) } } });

@@ -11,6 +11,7 @@ import { useToast } from "@/components/ui/ToastProvider";
 import {
   aplicarOverrideAction,
   aprovarCancelamentoAction,
+  concederCortesiaAction,
   conciliarAssinaturaAction,
   definirPlanoAction,
   listarPlataformaAction,
@@ -20,7 +21,7 @@ import {
 import { dataBr, reais, ROTULO_ESTADO } from "./formatacao";
 
 type Dados = NonNullable<Awaited<ReturnType<typeof listarPlataformaAction>>>;
-type AcaoModal = { tipo: "SUSPENDER" | "LIBERAR" | "REMOVER" | "CANCELAMENTO"; assinaturaId: string; titulo: string };
+type AcaoModal = { tipo: "SUSPENDER" | "LIBERAR" | "REMOVER" | "CANCELAMENTO" | "CORTESIA"; assinaturaId: string; titulo: string; cobrancaId?: string };
 
 /**
  * Administração da plataforma (proprietário do SaaS). A autorização é do servidor (papel admin + e-mail em
@@ -35,6 +36,7 @@ export function PlataformaAdmin() {
   const [justificativa, setJustificativa] = useState("");
   const [ate, setAte] = useState("");
   const [efetivo, setEfetivo] = useState("");
+  const [diasCortesia, setDiasCortesia] = useState("");
 
   const carregar = useCallback(() => {
     void listarPlataformaAction().then((r) => (r.sucesso ? (setDados(r), setErro(null)) : setErro(r.erro ?? "Falha ao carregar.")));
@@ -50,6 +52,7 @@ export function PlataformaAdmin() {
         setJustificativa("");
         setAte("");
         setEfetivo("");
+        setDiasCortesia("");
         carregar();
       } else mostrar("danger", r.erro ?? "Falha.");
     });
@@ -60,6 +63,7 @@ export function PlataformaAdmin() {
     const id = modal.assinaturaId;
     if (modal.tipo === "SUSPENDER") rodar(() => aplicarOverrideAction({ assinaturaId: id, estado: "SUSPENSA", motivo: justificativa }), "Assinatura suspensa (registrado).");
     if (modal.tipo === "LIBERAR") rodar(() => aplicarOverrideAction({ assinaturaId: id, estado: "LIBERADA", motivo: justificativa, ate }), "Liberação temporária registrada.");
+    if (modal.tipo === "CORTESIA") rodar(() => concederCortesiaAction({ assinaturaId: id, cobrancaId: modal.cobrancaId, dias: Number(diasCortesia), justificativa }), "Prazo de cortesia concedido (registrado).");
     if (modal.tipo === "REMOVER") rodar(() => removerOverrideAction({ assinaturaId: id, motivo: justificativa }), "Ação manual removida (registrado).");
     if (modal.tipo === "CANCELAMENTO") rodar(() => aprovarCancelamentoAction({ assinaturaId: id, efetivoEm: efetivo, justificativa }), "Cancelamento aprovado (registrado).");
   }
@@ -75,6 +79,59 @@ export function PlataformaAdmin() {
 
       {erro && <Alert variante="danger">{erro}</Alert>}
       {!dados && !erro && <p className="text-sm text-slate-500">Carregando…</p>}
+
+      {dados?.assinaturas && dados.assinaturas.some((a) => a.inadimplencia) && (
+        <Card semPadding className="overflow-x-auto" data-testid="inadimplencia">
+          <h2 className="px-5 pt-4 pb-1 text-sm font-semibold text-slate-700">Inadimplência e prazo de cortesia</h2>
+          <p className="px-5 pb-3 text-xs text-slate-500">A cortesia não quita a parcela, não altera vencimento nem valor e não cancela a recorrência do Asaas. Cada concessão fica registrada para sempre.</p>
+          <div className="flex flex-col divide-y divide-slate-100">
+            {dados.assinaturas.filter((a) => a.inadimplencia).map((a) => {
+              const i = a.inadimplencia!;
+              return (
+                <div key={a.assinaturaId} className="px-5 py-3 flex flex-col gap-2 text-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-semibold">
+                      {a.organizacao} — parcela {i.parcela} ({reais(i.valorCentavos)})
+                      {i.recusada && <span className="ml-2 text-xs font-normal text-warning-700">cobrança automática recusada (contrato vigente)</span>}
+                    </p>
+                    <Button tamanho="sm" variante="secondary" onClick={() => setModal({ tipo: "CORTESIA", assinaturaId: a.assinaturaId, cobrancaId: i.cobrancaId, titulo: "Conceder prazo adicional de cortesia" })}>Conceder cortesia</Button>
+                  </div>
+                  <dl className="grid grid-cols-2 lg:grid-cols-5 gap-2 text-xs">
+                    <div><dt className="text-slate-500">1. Vencimento original</dt><dd className="font-semibold">{dataBr(i.vencimento)}</dd></div>
+                    <div><dt className="text-slate-500">2. Fim dos {i.diasTolerancia} dias de tolerância</dt><dd className="font-semibold">{dataBr(i.fimTolerancia)}</dd></div>
+                    <div><dt className="text-slate-500">3. Prazo adicional de cortesia</dt><dd className="font-semibold">{i.cortesiaAte ? `até ${dataBr(i.cortesiaAte)}` : "nenhum"}</dd></div>
+                    <div><dt className="text-slate-500">4. Data efetiva de suspensão</dt><dd className="font-semibold">{dataBr(i.suspensaoEfetivaEm)}{i.suspensa ? " (já suspenso)" : ""}</dd></div>
+                    <div><dt className="text-slate-500">Tolerância transcorrida</dt><dd className="font-semibold">{Math.min(i.diasAtraso, i.diasTolerancia)} de {i.diasTolerancia} dia(s)</dd></div>
+                  </dl>
+                  {i.cortesias.length > 0 && (
+                    <ul className="text-xs text-slate-600 list-disc pl-5">
+                      {i.cortesias.map((c) => (
+                        <li key={c.id}>
+                          +{c.dias} dia(s) por {c.concedidaPorNome} em {c.em.slice(0, 16).replace("T", " ")} — limite {dataBr(c.limiteAnterior)} → {dataBr(c.limiteResultante)}. Justificativa: {c.justificativa}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      )}
+
+      {dados?.notificacoes && dados.notificacoes.length > 0 && (
+        <Card semPadding>
+          <h2 className="px-5 pt-4 pb-2 text-sm font-semibold text-slate-700">Avisos para a administração</h2>
+          <ul className="divide-y divide-slate-100">
+            {dados.notificacoes.map((n) => (
+              <li key={n.id} className="px-5 py-2 text-sm">
+                <p className="font-medium">{n.titulo} <span className="text-xs font-normal text-slate-400">{n.em.slice(0, 16).replace("T", " ")}</span></p>
+                <p className="text-xs text-slate-600">{n.mensagem}</p>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
 
       {dados?.assinaturas && (
         <Card semPadding className="overflow-x-auto">
@@ -192,6 +249,7 @@ export function PlataformaAdmin() {
       >
         <div className="flex flex-col gap-3">
           <Input rotulo="Justificativa (mínimo 10 caracteres — fica na auditoria)" value={justificativa} onChange={(e) => setJustificativa(e.target.value)} maxLength={500} />
+          {modal?.tipo === "CORTESIA" && <Input rotulo="Dias adicionais de cortesia" type="number" min={1} value={diasCortesia} onChange={(e) => setDiasCortesia(e.target.value)} />}
           {modal?.tipo === "LIBERAR" && <Input rotulo="Liberado até (no máximo 30 dias)" type="date" value={ate} onChange={(e) => setAte(e.target.value)} />}
           {modal?.tipo === "CANCELAMENTO" && <Input rotulo="Cancelamento efetivo em" type="date" value={efetivo} onChange={(e) => setEfetivo(e.target.value)} />}
         </div>
@@ -203,15 +261,15 @@ export function PlataformaAdmin() {
 function Planos({ planos, onSalvo }: { planos: NonNullable<Dados["planos"]>; onSalvo: () => void }) {
   const { mostrar } = useToast();
   const [pendente, iniciar] = useTransition();
-  const [edicao, setEdicao] = useState<Record<string, { valor: string; adesao: string; aviso: string; susp: string; validada: boolean; motivo: string }>>({});
+  const [edicao, setEdicao] = useState<Record<string, { valor: string; adesao: string; validada: boolean; motivo: string }>>({});
   const atual = (p: (typeof planos)[number]) =>
-    edicao[p.codigo] ?? { valor: p.valor_centavos === null ? "" : (p.valor_centavos / 100).toFixed(2), adesao: p.adesao_centavos === null ? "" : (p.adesao_centavos / 100).toFixed(2), aviso: String(p.dias_aviso_atraso), susp: String(p.dias_suspensao), validada: p.politica_validada, motivo: "" };
+    edicao[p.codigo] ?? { valor: p.valor_centavos === null ? "" : (p.valor_centavos / 100).toFixed(2), adesao: p.adesao_centavos === null ? "" : (p.adesao_centavos / 100).toFixed(2), validada: p.politica_validada, motivo: "" };
   const aCentavos = (t: string) => (t.trim() === "" ? null : Math.round(Number(t.replace(",", ".")) * 100));
 
   return (
     <Card className="flex flex-col gap-4">
-      <h2 className="text-sm font-semibold text-slate-700">Planos, valores e tolerância</h2>
-      <p className="text-xs text-slate-500">Nenhum valor é presumido: plano sem valor não pode ser contratado. A taxa de adesão (se existir) é separada da mensalidade.</p>
+      <h2 className="text-sm font-semibold text-slate-700">Planos e valores</h2>
+      <p className="text-xs text-slate-500">Nenhum valor é presumido: plano sem valor não pode ser contratado. A taxa de adesão (se existir) é separada da mensalidade. A tolerância é fixa: 7 dias corridos após o vencimento (a cortesia é concedida por parcela, na tabela de inadimplência).</p>
       <div className="grid gap-4 lg:grid-cols-2">
         {planos.map((p) => {
           const e = atual(p);
@@ -222,17 +280,15 @@ function Planos({ planos, onSalvo }: { planos: NonNullable<Dados["planos"]>; onS
               <div className="grid grid-cols-2 gap-3">
                 <Input rotulo="Mensalidade (R$)" value={e.valor} onChange={(x) => set({ valor: x.target.value })} placeholder="não definido" />
                 <Input rotulo="Adesão (R$, opcional)" value={e.adesao} onChange={(x) => set({ adesao: x.target.value })} />
-                <Input rotulo="2º aviso (dias de atraso)" value={e.aviso} onChange={(x) => set({ aviso: x.target.value })} />
-                <Input rotulo="Suspensão (dias de atraso)" value={e.susp} onChange={(x) => set({ susp: x.target.value })} />
               </div>
-              <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={e.validada} onChange={(x) => set({ validada: x.target.checked })} /> Tolerância validada comercialmente</label>
+              <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={e.validada} onChange={(x) => set({ validada: x.target.checked })} /> Política de tolerância validada comercialmente</label>
               <Input rotulo="Justificativa (auditoria)" value={e.motivo} onChange={(x) => set({ motivo: x.target.value })} />
               <Button
                 tamanho="sm"
                 disabled={pendente || e.motivo.trim().length < 10}
                 onClick={() =>
                   iniciar(async () => {
-                    const r = await definirPlanoAction({ codigo: p.codigo as "ANUAL" | "MENSAL", valorCentavos: aCentavos(e.valor), adesaoCentavos: aCentavos(e.adesao), diasAvisoAtraso: Number(e.aviso), diasSuspensao: Number(e.susp), politicaValidada: e.validada, motivo: e.motivo });
+                    const r = await definirPlanoAction({ codigo: p.codigo as "ANUAL" | "MENSAL", valorCentavos: aCentavos(e.valor), adesaoCentavos: aCentavos(e.adesao), politicaValidada: e.validada, motivo: e.motivo });
                     if (r.sucesso) { mostrar("success", "Plano atualizado (registrado)."); setEdicao((s) => { const n = { ...s }; delete n[p.codigo]; return n; }); onSalvo(); }
                     else mostrar("danger", r.erro ?? "Falha.");
                   })
@@ -240,7 +296,7 @@ function Planos({ planos, onSalvo }: { planos: NonNullable<Dados["planos"]>; onS
               >
                 Salvar plano
               </Button>
-              <p className="text-xs text-slate-400">Atual: {reais(p.valor_centavos)} · 2º aviso com {p.dias_aviso_atraso} dias · suspensão com {p.dias_suspensao} dias · {p.politica_validada ? "validada" : "NÃO validada"}</p>
+              <p className="text-xs text-slate-400">Atual: {reais(p.valor_centavos)} · {p.politica_validada ? "política validada" : "política NÃO validada"}</p>
             </div>
           );
         })}

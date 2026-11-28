@@ -1,6 +1,7 @@
 import { prisma } from "../prisma/client";
 import { hojeLocal } from "@/lib/utils/fuso";
-import { diferencaDias, ehDataIso } from "@/lib/licenca/cronograma";
+import { diferencaDias, ehDataIso, somarDiasIso } from "@/lib/licenca/cronograma";
+import { dataBR, DIAS_TOLERANCIA } from "@/lib/licenca/politica";
 import { avaliarContexto, carregarContextoDaAssinatura, criarNotificacoes, iso, paraDate, persistirAvaliacao, registrarHistorico, travarAssinatura } from "./nucleo";
 import { LicencaErro } from "./contratacao.service";
 import { conciliarAssinatura } from "./conciliacao.service";
@@ -82,12 +83,99 @@ export async function removerOverrideManual(p: { assinaturaId: string; motivo: s
   await persistirAvaliacao(p.assinaturaId, "ADMIN", p.agora);
 }
 
+// ---------------------------------------------------------------------------
+// Prazo adicional de cortesia
+// ---------------------------------------------------------------------------
+
+/**
+ * Salvaguarda TÉCNICA (não comercial) contra erro de digitação: uma única concessão aceita de 1 a 365 dias. Não há limite
+ * comercial nem de concessões sucessivas; o limite por concessão só evita datas absurdas por engano.
+ */
+export const MAX_DIAS_CORTESIA_POR_CONCESSAO = 365;
+
+const DEVE_PAGAR = ["PENDENTE", "RECUSADA", "ESTORNADA"];
+
+/**
+ * Concede dias adicionais de cortesia sobre uma cobrança VENCIDA e ainda não paga (durante a tolerância ou depois da
+ * suspensão). A concessão NÃO quita, NÃO altera vencimento, valor, parcelas, contrato nem a recorrência do Asaas: só grava
+ * uma linha imutável em `licenca_cortesias` (+ auditoria). A nova data-limite parte do maior entre a data-limite
+ * efetiva atual e HOJE — assim uma cortesia dada após a suspensão realmente restabelece o acesso pelos dias concedidos.
+ */
+export async function concederCortesia(p: {
+  assinaturaId: string;
+  cobrancaId?: string;
+  dias: number;
+  justificativa: string;
+  adminId: string;
+  agora?: Date;
+}) {
+  const agora = p.agora ?? new Date();
+  const hoje = hojeLocal(agora);
+  const motivo = justificativa(p.justificativa);
+  if (!Number.isInteger(p.dias) || p.dias < 1 || p.dias > MAX_DIAS_CORTESIA_POR_CONCESSAO) {
+    throw new LicencaErro(`Informe a quantidade de dias adicionais (1 a ${MAX_DIAS_CORTESIA_POR_CONCESSAO}).`, "DIAS_INVALIDOS");
+  }
+  const resultado = await prisma.$transaction(async (tx) => {
+    await travarAssinatura(tx, p.assinaturaId);
+    const ctx = await carregarContextoDaAssinatura(tx, p.assinaturaId);
+    if (!ctx) throw new LicencaErro("Assinatura não encontrada.", "ASSINATURA_INEXISTENTE");
+    const av = avaliarContexto(ctx, agora);
+    const cobrancaId = p.cobrancaId ?? av.resultado?.cobrancaEmAbertoId ?? null;
+    const cob = cobrancaId ? ctx.cobrancas.find((c) => c.id === cobrancaId) : undefined;
+    if (!cob) throw new LicencaErro("Não há parcela pendente para conceder cortesia.", "SEM_PARCELA_PENDENTE");
+    if (!DEVE_PAGAR.includes(cob.status)) throw new LicencaErro("A parcela já está paga ou cancelada: não há dívida para conceder cortesia.", "SEM_DIVIDA");
+    const venc = iso(cob.vencimento);
+    if (venc > hoje) throw new LicencaErro("A parcela ainda não venceu: a cortesia só vale para parcela vencida e não paga.", "PARCELA_NAO_VENCIDA");
+
+    const fimTolerancia = somarDiasIso(venc, DIAS_TOLERANCIA);
+    const anteriores = ctx.cortesias.filter((c) => c.cobranca_id === cob.id).map((c) => iso(c.limite_resultante));
+    const limiteAtual = anteriores.reduce((m, d) => (d > m ? d : m), fimTolerancia);
+    const base = limiteAtual > hoje ? limiteAtual : hoje;
+    const limiteResultante = somarDiasIso(base, p.dias);
+
+    const c = await tx.licencaCortesia.create({
+      data: {
+        assinatura_id: ctx.assinatura.id,
+        cobranca_id: cob.id,
+        dias: p.dias,
+        justificativa: motivo,
+        concedida_por: p.adminId,
+        vencimento_original: paraDate(venc),
+        fim_tolerancia: paraDate(fimTolerancia),
+        limite_anterior: paraDate(limiteAtual),
+        limite_resultante: paraDate(limiteResultante),
+      },
+    });
+    await registrarHistorico(tx, {
+      assinaturaId: ctx.assinatura.id,
+      organizacaoId: ctx.assinatura.organizacao_id,
+      tipo: "ACAO",
+      origem: "ADMIN",
+      acao: "CORTESIA_CONCEDIDA",
+      usuarioId: p.adminId,
+      motivo,
+      detalhes: { cortesiaId: c.id, cobrancaId: cob.id, parcela: cob.numero_parcela, dias: p.dias, vencimento: venc, fimTolerancia, limiteAnterior: limiteAtual, limiteResultante, suspensaoEfetivaEm: somarDiasIso(limiteResultante, 1) },
+    });
+    await criarNotificacoes(tx, ctx, [
+      {
+        tipo: "CORTESIA",
+        chave: `cortesia:${c.id}`,
+        severidade: "INFO",
+        titulo: "Prazo adicional de cortesia concedido",
+        mensagem: `A parcela ${cob.numero_parcela} (vencimento ${dataBR(venc)}) continua pendente. Concedemos um prazo adicional de cortesia: o acesso fica liberado até ${dataBR(limiteResultante)} e pode ser suspenso a partir de ${dataBR(somarDiasIso(limiteResultante, 1))} se o pagamento não for confirmado. A cortesia não quita a parcela.`,
+      },
+    ]);
+    return { cortesiaId: c.id, cobrancaId: cob.id, limiteAnterior: limiteAtual, limiteResultante, suspensaoEfetivaEm: somarDiasIso(limiteResultante, 1) };
+  });
+  // Recalcula o estado já com a cortesia (reativa se estava suspensa; NÃO marca nada como pago).
+  await persistirAvaliacao(p.assinaturaId, "ADMIN", agora);
+  return resultado;
+}
+
 export async function definirPlano(p: {
   codigo: "ANUAL" | "MENSAL";
   valorCentavos: number | null;
   adesaoCentavos?: number | null;
-  diasAvisoAtraso?: number;
-  diasSuspensao?: number;
   politicaValidada?: boolean;
   adminId: string;
   motivo: string;
@@ -97,18 +185,12 @@ export async function definirPlano(p: {
   if (p.adesaoCentavos != null && (!Number.isInteger(p.adesaoCentavos) || p.adesaoCentavos < 0)) throw new LicencaErro("Taxa de adesão inválida.", "ADESAO_INVALIDA");
   const antes = await prisma.plano.findUnique({ where: { codigo: p.codigo } });
   if (!antes) throw new LicencaErro("Plano inexistente.", "PLANO_INEXISTENTE");
-  const aviso = p.diasAvisoAtraso ?? antes.dias_aviso_atraso;
-  const susp = p.diasSuspensao ?? antes.dias_suspensao;
-  if (!Number.isInteger(aviso) || !Number.isInteger(susp) || aviso < 0 || susp <= aviso) throw new LicencaErro("A suspensão precisa vir depois do segundo aviso.", "TOLERANCIA_INVALIDA");
-
   await prisma.$transaction(async (tx) => {
     await tx.plano.update({
       where: { codigo: p.codigo },
       data: {
         valor_centavos: p.valorCentavos,
         adesao_centavos: p.adesaoCentavos === undefined ? antes.adesao_centavos : p.adesaoCentavos,
-        dias_aviso_atraso: aviso,
-        dias_suspensao: susp,
         politica_validada: p.politicaValidada ?? antes.politica_validada,
       },
     });
@@ -118,7 +200,7 @@ export async function definirPlano(p: {
       acao: "PLANO_ALTERADO",
       usuarioId: p.adminId,
       motivo,
-      detalhes: { plano: p.codigo, antes: { valor: antes.valor_centavos, adesao: antes.adesao_centavos, aviso: antes.dias_aviso_atraso, suspensao: antes.dias_suspensao }, depois: { valor: p.valorCentavos, aviso, suspensao: susp } },
+      detalhes: { plano: p.codigo, antes: { valor: antes.valor_centavos, adesao: antes.adesao_centavos }, depois: { valor: p.valorCentavos } },
     });
   });
 }
@@ -165,6 +247,39 @@ export interface LinhaAssinaturaPlataforma {
   override: string | null;
   cancelamentoSolicitado: boolean;
   integracaoPendente: boolean;
+  /** Parcela vencida e não paga (inadimplência), com os quatro marcos de data; null se não há atraso. */
+  inadimplencia: Inadimplencia | null;
+}
+
+export interface CortesiaLinha {
+  id: string;
+  dias: number;
+  justificativa: string;
+  concedidaPor: string;
+  concedidaPorNome: string;
+  em: string;
+  limiteAnterior: string;
+  limiteResultante: string;
+}
+
+export interface Inadimplencia {
+  cobrancaId: string;
+  parcela: number;
+  valorCentavos: number;
+  /** 1. Vencimento original. */
+  vencimento: string;
+  /** Cartão/cobrança automática recusada (falha de pagamento — o contrato segue vigente). */
+  recusada: boolean;
+  diasAtraso: number;
+  diasTolerancia: number;
+  /** 2. Último dia dos 7 dias de tolerância. */
+  fimTolerancia: string;
+  /** 3. Último dia liberado por cortesia (null se não há). */
+  cortesiaAte: string | null;
+  /** 4. Data efetiva de suspensão (vencimento+8, ou o dia seguinte ao fim da cortesia). */
+  suspensaoEfetivaEm: string;
+  suspensa: boolean;
+  cortesias: CortesiaLinha[];
 }
 
 export async function listarAssinaturasPlataforma(agora: Date = new Date()): Promise<LinhaAssinaturaPlataforma[]> {
@@ -175,6 +290,35 @@ export async function listarAssinaturasPlataforma(agora: Date = new Date()): Pro
     if (!ctx) continue;
     const av = avaliarContexto(ctx, agora);
     const r = av.resultado;
+    let inadimplencia: Inadimplencia | null = null;
+    const cob = r?.cobrancaEmAbertoId ? ctx.cobrancas.find((c) => c.id === r.cobrancaEmAbertoId) : undefined;
+    if (r && cob && r.diasAtraso !== null && r.fimTolerancia && r.estado !== "ENCERRADA") {
+      const ids = ctx.cortesias.filter((c) => c.cobranca_id === cob.id);
+      const nomes = new Map((await prisma.usuario.findMany({ where: { id: { in: [...new Set(ids.map((c) => c.concedida_por))] } }, select: { id: true, nome: true } })).map((u) => [u.id, u.nome]));
+      inadimplencia = {
+        cobrancaId: cob.id,
+        parcela: cob.numero_parcela,
+        valorCentavos: cob.valor_centavos,
+        vencimento: iso(cob.vencimento),
+        recusada: cob.status === "RECUSADA",
+        diasAtraso: r.diasAtraso,
+        diasTolerancia: DIAS_TOLERANCIA,
+        fimTolerancia: r.fimTolerancia,
+        cortesiaAte: r.cortesiaAte,
+        suspensaoEfetivaEm: r.suspensaoEm ?? somarDiasIso(r.fimTolerancia, 1),
+        suspensa: r.acesso === "SOMENTE_ASSINATURA",
+        cortesias: ids.map((c) => ({
+          id: c.id,
+          dias: c.dias,
+          justificativa: c.justificativa,
+          concedidaPor: c.concedida_por,
+          concedidaPorNome: nomes.get(c.concedida_por) ?? "—",
+          em: c.created_at.toISOString(),
+          limiteAnterior: iso(c.limite_anterior),
+          limiteResultante: iso(c.limite_resultante),
+        })),
+      };
+    }
     linhas.push({
       assinaturaId: a.id,
       organizacao: a.organizacao.nome,
@@ -189,9 +333,15 @@ export async function listarAssinaturasPlataforma(agora: Date = new Date()): Pro
       override: a.override_estado,
       cancelamentoSolicitado: Boolean(a.cancelamento_pedido_em),
       integracaoPendente: ctx.contratos.some((c) => c.status !== "CANCELADO" && !c.asaas_subscription_id),
+      inadimplencia,
     });
   }
   return linhas;
+}
+
+export async function listarNotificacoesPlataforma(limite = 50) {
+  const itens = await prisma.licencaNotificacao.findMany({ where: { destino: "PLATAFORMA" }, orderBy: { created_at: "desc" }, take: Math.min(limite, 200), include: { organizacao: { select: { nome: true } } } });
+  return itens.map((n) => ({ id: n.id, tipo: n.tipo, severidade: n.severidade, titulo: n.titulo, mensagem: n.mensagem, organizacao: n.organizacao.nome, em: n.created_at.toISOString(), email: n.email_status }));
 }
 
 export async function listarEventosAsaas(filtro: { status?: string; limite?: number } = {}) {

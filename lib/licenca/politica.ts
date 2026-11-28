@@ -9,11 +9,22 @@ import { diferencaDias, somarDiasIso } from "./cronograma";
  * dados registrados; e a suspensão por atraso só é aplicada depois de uma conciliação bem-sucedida quando o Asaas está
  * configurado (`conciliacaoRecente === false` adia a suspensão).
  *
- * Regra de tolerância (configurável por plano; padrão aprovado):
- *   atraso 0–4 dias  → PAGAMENTO_PENDENTE (uso liberado, aviso de pagamento pendente)
- *   atraso 5–9 dias  → EM_TOLERANCIA (uso liberado, segundo aviso: "restam N dias")
- *   atraso ≥ 10 dias → SUSPENSA (só login, Assinatura, cobranças, suporte e sair)
+ * Regra de inadimplência (comercial, 7 dias corridos — substitui a antiga 5/10 dias):
+ *   no dia do vencimento (atraso 0)      → PAGAMENTO_PENDENTE (vence normalmente; uso liberado)
+ *   dias 1 a 7 após o vencimento         → EM_TOLERANCIA (uso liberado, "restam N dias")
+ *   a partir do 8º dia após o vencimento → SUSPENSA (só login, Assinatura, cobranças, suporte e sair)
+ * Ex.: vence dia 15 → 16..22 tolerância → suspensão no dia 23.
+ *
+ * Prazo ADICIONAL de cortesia (concedido por um administrador da plataforma, sempre justificado e auditado fora daqui)
+ * adia a data efetiva de suspensão; NÃO quita, NÃO muda vencimento nem valor. A política só recebe a data-limite
+ * resultante (`cortesiaAte`, último dia liberado) — o histórico de cada concessão fica no banco.
  */
+
+/** Dias corridos de tolerância depois do vencimento (regra comercial; não é configurável por plano). */
+export const DIAS_TOLERANCIA = 7;
+
+/** "YYYY-MM-DD" → "dd/mm/aaaa" para mensagens ao usuário. */
+export const dataBR = (iso: string): string => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
 
 export type EstadoLicenca =
   | "AGUARDANDO_PAGAMENTO"
@@ -40,10 +51,13 @@ export type Acesso = "LIBERADO" | "SOMENTE_ASSINATURA";
 export type StatusCobranca = "PENDENTE" | "CONFIRMADA" | "RECUSADA" | "ESTORNADA" | "CANCELADA";
 
 export interface ConfigPolitica {
-  /** Dias de atraso para o segundo aviso. */
-  diasAvisoAtraso: number;
-  /** Dias de atraso para suspender. */
-  diasSuspensao: number;
+  /** Dias corridos de tolerância após o vencimento (padrão 7). */
+  diasTolerancia: number;
+  /**
+   * Carência (dias) depois do FIM de um contrato anual sem renovação. Regra automática EXISTENTE, mantida como estava
+   * (10 dias) e a validar comercialmente; não se confunde com a tolerância de parcela.
+   */
+  diasCarenciaPosContrato: number;
   /** Quantos dias antes do vencimento a assinatura fica "próxima do vencimento". */
   diasProximoVencimento: number;
   /** Aviso de renovação do contrato anual (dias antes do fim). */
@@ -51,8 +65,8 @@ export interface ConfigPolitica {
 }
 
 export const CONFIG_PADRAO: ConfigPolitica = {
-  diasAvisoAtraso: 5,
-  diasSuspensao: 10,
+  diasTolerancia: DIAS_TOLERANCIA,
+  diasCarenciaPosContrato: 10,
   diasProximoVencimento: 5,
   diasAvisoRenovacao: 30,
 };
@@ -80,6 +94,8 @@ export interface EntradaPolitica {
   cobrancas: CobrancaPolitica[];
   cancelamentoEfetivoEm?: string | null;
   override?: { estado: "SUSPENSA" | "LIBERADA"; ate?: string | null } | null;
+  /** Concessões de cortesia (uma por registro): vale a maior data-limite (último dia liberado) da cobrança em aberto. */
+  cortesias?: { cobranca_id: string; limite: string }[];
   /**
    * null = não se aplica (Asaas não configurado ou assinatura sem vínculo);
    * true = conciliação bem-sucedida recente; false = há vínculo com o Asaas e a conciliação falhou/está vencida.
@@ -100,8 +116,16 @@ export interface ResultadoPolitica {
   /** Primeira cobrança não paga (a que decide o atraso). */
   cobrancaEmAbertoId: string | null;
   proximoVencimento: string | null;
-  /** Dia (inclusive) a partir do qual o acesso é suspenso, se houver atraso. */
+  /** Dia (inclusive) a partir do qual o acesso é suspenso, já considerando a cortesia (data EFETIVA de suspensão). */
   suspensaoEm: string | null;
+  /** Último dia dos 7 dias de tolerância padrão (vencimento + 7). */
+  fimTolerancia: string | null;
+  /** Data de suspensão SEM cortesia (vencimento + 8). */
+  suspensaoPadraoEm: string | null;
+  /** Último dia liberado por cortesia (se existir alguma que ultrapasse a tolerância padrão). */
+  cortesiaAte: string | null;
+  /** Hoje está dentro do prazo adicional de cortesia (depois dos 7 dias padrão)? */
+  cortesiaVigente: boolean;
   parcelasPagas: number;
   parcelasPrevistas: number | null;
   parcelasPendentes: number | null;
@@ -153,6 +177,10 @@ export function avaliarLicenca(e: EntradaPolitica): ResultadoPolitica {
     diasAtraso: null as number | null,
     diasRestantesParaSuspensao: null as number | null,
     suspensaoEm: null as string | null,
+    fimTolerancia: null as string | null,
+    suspensaoPadraoEm: null as string | null,
+    cortesiaAte: null as string | null,
+    cortesiaVigente: false,
     suspensaoAdiadaPorVerificacao: false,
   };
   const res = (estado: EstadoLicenca, acesso: Acesso, avisoNivel: NivelAviso, mensagem: string, extra: Partial<typeof sem> = {}): ResultadoPolitica => ({
@@ -175,33 +203,41 @@ export function avaliarLicenca(e: EntradaPolitica): ResultadoPolitica {
   // 2) Contrato anual terminado sem renovação: carência igual à de suspensão, depois acesso restrito.
   if (e.contrato.tipo === "ANUAL" && e.contrato.fim && e.hoje >= e.contrato.fim && !e.contrato.renovado) {
     const dias = diferencaDias(e.contrato.fim, e.hoje);
-    const limite = somarDiasIso(e.contrato.fim, cfg.diasSuspensao);
-    const bloqueado = dias >= cfg.diasSuspensao;
+    const limite = somarDiasIso(e.contrato.fim, cfg.diasCarenciaPosContrato);
+    const bloqueado = dias >= cfg.diasCarenciaPosContrato;
     return aplicarOverride(
       res(
         "ENCERRADA",
         bloqueado ? "SOMENTE_ASSINATURA" : "LIBERADO",
         bloqueado ? 3 : 1,
-        bloqueado ? "Contrato encerrado. Renove para voltar a usar o sistema." : `Contrato encerrado. Renove até ${limite} para não perder o acesso.`,
-        { diasAtraso: dias, diasRestantesParaSuspensao: Math.max(cfg.diasSuspensao - dias, 0), suspensaoEm: limite }
+        bloqueado ? "Contrato encerrado. Renove para voltar a usar o sistema." : `Contrato encerrado. Renove até ${dataBR(limite)} para não perder o acesso.`,
+        { diasAtraso: dias, diasRestantesParaSuspensao: Math.max(cfg.diasCarenciaPosContrato - dias, 0), suspensaoEm: limite }
       ),
       e
     );
   }
 
-  // 3) Atraso: primeira cobrança que ainda deve e já venceu.
+  // 3) Atraso: primeira cobrança que ainda deve e já venceu. Tolerância = DIAS_TOLERANCIA dias corridos DEPOIS do vencimento;
+  //    o acesso só é suspenso no dia seguinte ao fim da tolerância (e da cortesia, se houver). Datas civis, sem UTC.
   if (b.aberta && b.aberta.vencimento <= e.hoje) {
     const atraso = diferencaDias(b.aberta.vencimento, e.hoje);
-    const suspensaoEm = somarDiasIso(b.aberta.vencimento, cfg.diasSuspensao);
-    const restantes = Math.max(cfg.diasSuspensao - atraso, 0);
-    if (atraso >= cfg.diasSuspensao) {
+    const fimTolerancia = somarDiasIso(b.aberta.vencimento, cfg.diasTolerancia);
+    const suspensaoPadraoEm = somarDiasIso(b.aberta.vencimento, cfg.diasTolerancia + 1);
+    const maiorCortesia = (e.cortesias ?? []).filter((c) => c.cobranca_id === b.aberta!.id).reduce<string | null>((m, c) => (m === null || c.limite > m ? c.limite : m), null);
+    const cortesiaAte = maiorCortesia && maiorCortesia > fimTolerancia ? maiorCortesia : null;
+    const ultimoDiaLiberado = cortesiaAte ?? fimTolerancia;
+    const suspensaoEm = somarDiasIso(ultimoDiaLiberado, 1);
+    const cortesiaVigente = cortesiaAte !== null && e.hoje > fimTolerancia && e.hoje <= cortesiaAte;
+    const datas = { fimTolerancia, suspensaoPadraoEm, cortesiaAte, cortesiaVigente, suspensaoEm };
+
+    if (e.hoje > ultimoDiaLiberado) {
       if (e.conciliacaoRecente === false) {
         // Há vínculo com o Asaas, mas não conseguimos confirmar que ainda está em aberto: não presume inadimplência.
         return aplicarOverride(
           res("EM_TOLERANCIA", "LIBERADO", 2, "Estamos confirmando seu pagamento junto ao banco. O acesso segue liberado enquanto isso.", {
+            ...datas,
             diasAtraso: atraso,
             diasRestantesParaSuspensao: 0,
-            suspensaoEm,
             suspensaoAdiadaPorVerificacao: true,
           }),
           e
@@ -209,29 +245,30 @@ export function avaliarLicenca(e: EntradaPolitica): ResultadoPolitica {
       }
       return aplicarOverride(
         res("SUSPENSA", "SOMENTE_ASSINATURA", 3, "Acesso suspenso por falta de pagamento. Regularize para voltar a usar o sistema.", {
+          ...datas,
           diasAtraso: atraso,
           diasRestantesParaSuspensao: 0,
-          suspensaoEm,
         }),
         e
       );
     }
-    if (atraso >= cfg.diasAvisoAtraso) {
+    const restantes = diferencaDias(e.hoje, suspensaoEm);
+    if (atraso === 0) {
       return aplicarOverride(
-        res("EM_TOLERANCIA", "LIBERADO", 2, `Pagamento em atraso. Restam ${restantes} dia(s) para regularizar antes da suspensão do acesso.`, {
-          diasAtraso: atraso,
-          diasRestantesParaSuspensao: restantes,
-          suspensaoEm,
-        }),
+        res("PAGAMENTO_PENDENTE", "LIBERADO", 1, "Sua mensalidade vence hoje. Pague para manter o acesso.", { ...datas, diasAtraso: atraso, diasRestantesParaSuspensao: restantes }),
         e
       );
     }
     return aplicarOverride(
-      res("PAGAMENTO_PENDENTE", "LIBERADO", 1, atraso === 0 ? "Sua mensalidade vence hoje. Pague para manter o acesso." : "Pagamento pendente. Regularize para evitar a suspensão.", {
-        diasAtraso: atraso,
-        diasRestantesParaSuspensao: restantes,
-        suspensaoEm,
-      }),
+      res(
+        "EM_TOLERANCIA",
+        "LIBERADO",
+        2,
+        cortesiaVigente
+          ? `Pagamento em atraso. Prazo adicional de cortesia concedido: o acesso segue liberado até ${dataBR(ultimoDiaLiberado)} e será suspenso em ${dataBR(suspensaoEm)} se o pagamento não for confirmado.`
+          : `Pagamento em atraso. O acesso segue liberado até ${dataBR(ultimoDiaLiberado)} e será suspenso em ${dataBR(suspensaoEm)} se o pagamento não for confirmado.`,
+        { ...datas, diasAtraso: atraso, diasRestantesParaSuspensao: restantes }
+      ),
       e
     );
   }

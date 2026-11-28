@@ -81,6 +81,18 @@ export function PainelAssinatura({ painel, ehAdmin, ehPlataforma }: Props) {
               {a.liberadoManualmente && <span className="text-xs text-slate-500">liberação temporária pela administração</span>}
             </div>
             <p className="text-slate-800" data-testid="mensagem-situacao">{a.mensagem}</p>
+            {a.diasAtraso !== null && a.fimTolerancia && a.estado !== "ENCERRADA" && a.estado !== "CANCELADA" && (
+              <div data-testid="prazos-inadimplencia" className="rounded-xl bg-slate-50 p-3 text-sm text-slate-700 flex flex-col gap-1">
+                {a.cobrancaRecusada && (
+                  <p>
+                    <strong>A cobrança automática não foi aprovada.</strong> Isso não cancela o contrato: a parcela segue pendente. Atualize o cartão ou pague pelo link da fatura.
+                  </p>
+                )}
+                <p>Fim da tolerância de 7 dias: <strong>{dataBr(a.fimTolerancia)}</strong></p>
+                {a.cortesiaAte && <p>Prazo adicional de cortesia até: <strong>{dataBr(a.cortesiaAte)}</strong></p>}
+                <p>{a.acesso === "LIBERADO" ? "Suspensão prevista para" : "Suspenso desde"}: <strong>{dataBr(a.suspensaoEm)}</strong></p>
+              </div>
+            )}
             {a.cancelamentoSolicitado && (
               <Alert variante="info">
                 {a.cancelamentoEfetivoEm ? `Cancelamento confirmado: o acesso segue até ${dataBr(a.cancelamentoEfetivoEm)}.` : "Pedido de cancelamento recebido e em análise. O acesso continua normal."}

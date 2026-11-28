@@ -72,6 +72,13 @@ export interface PainelAssinatura {
     diasAtraso: number | null;
     diasRestantesParaSuspensao: number | null;
     suspensaoEm: string | null;
+    /** Último dia dos 7 dias de tolerância (vencimento + 7). */
+    fimTolerancia: string | null;
+    /** Último dia liberado por cortesia da administração, se houver. */
+    cortesiaAte: string | null;
+    cortesiaVigente: boolean;
+    /** A cobrança automática (cartão) foi recusada/falhou: é falha de pagamento, o contrato segue vigente. */
+    cobrancaRecusada: boolean;
     avisoRenovacao: boolean;
     diasParaFim: number | null;
     podeRenovar: boolean;
@@ -109,7 +116,7 @@ export async function obterPainel(): Promise<PainelAssinatura> {
   if (!org) return base;
 
   const av = await avaliarOrganizacao(org.id);
-  const notifs = await prisma.licencaNotificacao.findMany({ where: { organizacao_id: org.id }, orderBy: { created_at: "desc" }, take: 30 });
+  const notifs = await prisma.licencaNotificacao.findMany({ where: { organizacao_id: org.id, destino: "CLIENTE" }, orderBy: { created_at: "desc" }, take: 30 });
   base.notificacoes = notifs.map((n) => ({
     id: n.id,
     tipo: n.tipo,
@@ -159,6 +166,10 @@ export async function obterPainel(): Promise<PainelAssinatura> {
     diasAtraso: r.diasAtraso,
     diasRestantesParaSuspensao: r.diasRestantesParaSuspensao,
     suspensaoEm: r.suspensaoEm,
+    fimTolerancia: r.fimTolerancia,
+    cortesiaAte: r.cortesiaAte,
+    cortesiaVigente: r.cortesiaVigente,
+    cobrancaRecusada: ctx.cobrancas.some((c) => c.id === r.cobrancaEmAbertoId && c.status === "RECUSADA"),
     avisoRenovacao: r.avisoRenovacao,
     diasParaFim: r.diasParaFimContrato,
     podeRenovar,

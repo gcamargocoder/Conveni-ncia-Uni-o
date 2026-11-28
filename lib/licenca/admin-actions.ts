@@ -4,11 +4,13 @@ import { verificarAcesso } from "@/lib/auth/servidor";
 import { ehAdminPlataforma } from "@/lib/licenca/config";
 import {
   aplicarOverrideManual,
+  concederCortesia,
   conciliarPorAdmin,
   definirPlano,
   listarAssinaturasPlataforma,
   listarEventosAsaas,
   listarHistoricoPlataforma,
+  listarNotificacoesPlataforma,
   removerOverrideManual,
   reprocessarEvento,
   type LinhaAssinaturaPlataforma,
@@ -36,24 +38,25 @@ export interface ResultadoAdmin {
   erro?: string;
 }
 
-export async function listarPlataformaAction(): Promise<{ sucesso: boolean; erro?: string; assinaturas?: LinhaAssinaturaPlataforma[]; eventos?: Awaited<ReturnType<typeof listarEventosAsaas>>; historico?: Awaited<ReturnType<typeof listarHistoricoPlataforma>>; planos?: { codigo: string; nome: string; valor_centavos: number | null; adesao_centavos: number | null; dias_aviso_atraso: number; dias_suspensao: number; politica_validada: boolean }[] }> {
+export async function listarPlataformaAction(): Promise<{ sucesso: boolean; erro?: string; assinaturas?: LinhaAssinaturaPlataforma[]; eventos?: Awaited<ReturnType<typeof listarEventosAsaas>>; historico?: Awaited<ReturnType<typeof listarHistoricoPlataforma>>; notificacoes?: Awaited<ReturnType<typeof listarNotificacoesPlataforma>>; planos?: { codigo: string; nome: string; valor_centavos: number | null; adesao_centavos: number | null; politica_validada: boolean }[] }> {
   const acesso = await verificarAcesso("admin", { licenca: "isento" });
   if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
   if (!ehAdminPlataforma(acesso.sessao.usuario)) return { sucesso: false, erro: NEGADO };
   try {
-    const [assinaturas, eventos, historico, planos] = await Promise.all([
+    const [assinaturas, eventos, historico, notificacoes, planos] = await Promise.all([
       listarAssinaturasPlataforma(),
       listarEventosAsaas({ limite: 100 }),
       listarHistoricoPlataforma(100),
-      prisma.plano.findMany({ orderBy: { codigo: "asc" }, select: { codigo: true, nome: true, valor_centavos: true, adesao_centavos: true, dias_aviso_atraso: true, dias_suspensao: true, politica_validada: true } }),
+      listarNotificacoesPlataforma(50),
+      prisma.plano.findMany({ orderBy: { codigo: "asc" }, select: { codigo: true, nome: true, valor_centavos: true, adesao_centavos: true, politica_validada: true } }),
     ]);
-    return { sucesso: true, assinaturas, eventos, historico, planos: planos.map((p) => ({ ...p, nome: rotuloDoPlano(p.codigo) })) };
+    return { sucesso: true, assinaturas, eventos, historico, notificacoes, planos: planos.map((p) => ({ ...p, nome: rotuloDoPlano(p.codigo) })) };
   } catch (e) {
     return { sucesso: false, erro: erroSeguro(e, "listar") };
   }
 }
 
-export async function definirPlanoAction(entrada: { codigo: "ANUAL" | "MENSAL"; valorCentavos: number | null; adesaoCentavos?: number | null; diasAvisoAtraso?: number; diasSuspensao?: number; politicaValidada?: boolean; motivo: string }): Promise<ResultadoAdmin> {
+export async function definirPlanoAction(entrada: { codigo: "ANUAL" | "MENSAL"; valorCentavos: number | null; adesaoCentavos?: number | null; politicaValidada?: boolean; motivo: string }): Promise<ResultadoAdmin> {
   const acesso = await verificarAcesso("admin", { licenca: "isento" });
   if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
   if (!ehAdminPlataforma(acesso.sessao.usuario)) return { sucesso: false, erro: NEGADO };
@@ -76,6 +79,28 @@ export async function aplicarOverrideAction(entrada: { assinaturaId: string; est
     return { sucesso: true };
   } catch (e) {
     return { sucesso: false, erro: erroSeguro(e, "override") };
+  }
+}
+
+/**
+ * Concede dias adicionais de cortesia a uma parcela vencida e não paga. O administrador responsável é SEMPRE o da sessão
+ * (nunca vem do corpo da chamada); a justificativa é obrigatória. Não quita, não altera vencimento/valor/contrato/Asaas.
+ */
+export async function concederCortesiaAction(entrada: { assinaturaId: string; cobrancaId?: string; dias: number; justificativa: string }): Promise<ResultadoAdmin & { suspensaoEfetivaEm?: string; limiteResultante?: string }> {
+  const acesso = await verificarAcesso("admin", { licenca: "isento" });
+  if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
+  if (!ehAdminPlataforma(acesso.sessao.usuario)) return { sucesso: false, erro: NEGADO };
+  try {
+    const r = await concederCortesia({
+      assinaturaId: String(entrada?.assinaturaId),
+      cobrancaId: entrada?.cobrancaId ? String(entrada.cobrancaId) : undefined,
+      dias: Number(entrada?.dias),
+      justificativa: String(entrada?.justificativa ?? ""),
+      adminId: acesso.sessao.usuario.id,
+    });
+    return { sucesso: true, suspensaoEfetivaEm: r.suspensaoEfetivaEm, limiteResultante: r.limiteResultante };
+  } catch (e) {
+    return { sucesso: false, erro: erroSeguro(e, "cortesia") };
   }
 }
 

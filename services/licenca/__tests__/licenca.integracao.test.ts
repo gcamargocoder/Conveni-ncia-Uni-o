@@ -32,7 +32,7 @@ import { contratarPlano, integrarContrato, renovarContrato, solicitarCancelament
 import { receberWebhook } from "../webhook.service";
 import { avaliarOrganizacao } from "../avaliacao.service";
 import { conciliarAssinatura } from "../conciliacao.service";
-import { aplicarOverrideManual, definirPlano, listarAssinaturasPlataforma, reprocessarEvento, removerOverrideManual } from "../admin.service";
+import { aplicarOverrideManual, concederCortesia, definirPlano, listarAssinaturasPlataforma, reprocessarEvento, removerOverrideManual } from "../admin.service";
 import { persistirAvaliacao } from "../nucleo";
 import { obterPainel } from "../painel.service";
 import { fimDoContratoAnual, gerarCronograma, somarMeses } from "@/lib/licenca/cronograma";
@@ -42,7 +42,7 @@ import { finalizarVendaAction } from "@/lib/vendas/actions";
 import { criarProdutoAction } from "@/lib/produtos/actions";
 import { listarCaixasAction } from "@/lib/caixa/actions";
 import { obterPainelAssinaturaAction, contratarPlanoAction, marcarNotificacoesLidasAction, solicitarCancelamentoAction } from "@/lib/licenca/actions";
-import { definirPlanoAction, aplicarOverrideAction, listarPlataformaAction } from "@/lib/licenca/admin-actions";
+import { definirPlanoAction, aplicarOverrideAction, concederCortesiaAction, listarPlataformaAction } from "@/lib/licenca/admin-actions";
 import { logoutAction, verificarSessaoAction } from "@/lib/auth/sessao-actions";
 
 const SENHA = "Cafe-com-Leite-42";
@@ -129,7 +129,8 @@ async function pagar(subId: string, parcela: number, vencimento: string, valorRe
 }
 
 const estadoDaAssinatura = async (id: string) => (await prisma.assinatura.findUniqueOrThrow({ where: { id } })).estado;
-const notifs = async (assinaturaId: string) => (await prisma.licencaNotificacao.findMany({ where: { assinatura_id: assinaturaId }, orderBy: { created_at: "asc" } })).map((n) => n.tipo);
+/** Notificações DO CLIENTE (as da administração da plataforma têm destino próprio). */
+const notifs = async (assinaturaId: string) => (await prisma.licencaNotificacao.findMany({ where: { assinatura_id: assinaturaId, destino: "CLIENTE" }, orderBy: { created_at: "asc" } })).map((n) => n.tipo);
 
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -390,7 +391,7 @@ describe("plano anual: doze cobranças, encerramento e renovação", () => {
 });
 
 // =========================================================================== tolerância: 0, 5 e 10 dias
-describe("cobrança vencida: vencimento, 5º dia, 10º dia e regularização", () => {
+describe("cobrança vencida: vencimento, tolerância de 7 dias e regularização", () => {
   async function comParcela1Vencendo() {
     const c = await contratar("MENSAL", "2026-03-04");
     return c;
@@ -400,15 +401,14 @@ describe("cobrança vencida: vencimento, 5º dia, 10º dia e regularização", (
     return persistirAvaliacao(id, "SISTEMA");
   };
 
-  it("percorre o calendário: libera até o 9º dia, avisa no vencimento e no 5º, suspende no 10º (histórico e notificações únicos)", async () => {
+  it("percorre o calendário: vence dia 4; 5 a 11 tolerância; suspende dia 12 (histórico e notificações únicos)", async () => {
     const c = await comParcela1Vencendo();
-    expect((await dia(c.assinaturaId, "2026-03-04")).resultado).toMatchObject({ estado: "PAGAMENTO_PENDENTE", acesso: "LIBERADO", avisoNivel: 1 });
-    expect((await dia(c.assinaturaId, "2026-03-08")).resultado).toMatchObject({ estado: "PAGAMENTO_PENDENTE", acesso: "LIBERADO" });
-    expect((await dia(c.assinaturaId, "2026-03-09")).resultado).toMatchObject({ estado: "EM_TOLERANCIA", acesso: "LIBERADO", avisoNivel: 2, diasRestantesParaSuspensao: 5 });
-    expect((await dia(c.assinaturaId, "2026-03-13")).resultado).toMatchObject({ estado: "EM_TOLERANCIA", acesso: "LIBERADO", diasRestantesParaSuspensao: 1 });
-    expect((await dia(c.assinaturaId, "2026-03-14")).resultado).toMatchObject({ estado: "SUSPENSA", acesso: "SOMENTE_ASSINATURA", avisoNivel: 3 });
+    expect((await dia(c.assinaturaId, "2026-03-04")).resultado).toMatchObject({ estado: "PAGAMENTO_PENDENTE", acesso: "LIBERADO", avisoNivel: 1, suspensaoEm: "2026-03-12" });
+    expect((await dia(c.assinaturaId, "2026-03-05")).resultado).toMatchObject({ estado: "EM_TOLERANCIA", acesso: "LIBERADO", avisoNivel: 2, diasRestantesParaSuspensao: 7 });
+    expect((await dia(c.assinaturaId, "2026-03-11")).resultado).toMatchObject({ estado: "EM_TOLERANCIA", acesso: "LIBERADO", diasRestantesParaSuspensao: 1 });
+    expect((await dia(c.assinaturaId, "2026-03-12")).resultado).toMatchObject({ estado: "SUSPENSA", acesso: "SOMENTE_ASSINATURA", avisoNivel: 3 });
     // reavaliar várias vezes não duplica nada
-    for (let i = 0; i < 4; i++) await dia(c.assinaturaId, "2026-03-14");
+    for (let i = 0; i < 4; i++) await dia(c.assinaturaId, "2026-03-12");
 
     expect(await notifs(c.assinaturaId)).toEqual(["PAGAMENTO_PENDENTE", "SEGUNDO_AVISO", "SUSPENSAO"]);
     const estados = await prisma.licencaHistorico.findMany({ where: { assinatura_id: c.assinaturaId, tipo: "ESTADO" }, orderBy: { created_at: "asc" } });
@@ -480,18 +480,11 @@ describe("cobrança vencida: vencimento, 5º dia, 10º dia e regularização", (
     expect(await notifs(c2.assinaturaId)).not.toContain("SUSPENSAO");
   });
 
-  it("tolerância configurável por plano (3 e 7 dias) vale para o plano mensal", async () => {
-    await definirPlano({ codigo: "MENSAL", valorCentavos: VALOR_MENSAL, diasAvisoAtraso: 3, diasSuspensao: 7, adminId: ids.usuarioAdmin, motivo: "teste de política configurável" });
-    const c = await comParcela1Vencendo();
-    expect((await dia(c.assinaturaId, "2026-03-07")).resultado!.estado).toBe("EM_TOLERANCIA");
-    expect((await dia(c.assinaturaId, "2026-03-11")).resultado!.estado).toBe("SUSPENSA");
-  });
-
   it("o prazo é calculado pelo dia civil de São Paulo, não pelo UTC (23h30 de São Paulo ainda é o dia anterior em UTC+0 do dia seguinte)", async () => {
     const c = await comParcela1Vencendo();
-    vi.setSystemTime(new Date("2026-03-14T02:30:00Z")); // 23h30 do dia 13 em São Paulo: só 9 dias de atraso
+    vi.setSystemTime(new Date("2026-03-12T02:30:00Z")); // 23h30 do dia 11 em São Paulo: ainda no sétimo dia de tolerância
     expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado!.estado).toBe("EM_TOLERANCIA");
-    vi.setSystemTime(new Date("2026-03-14T03:00:00Z")); // 00h00 do dia 14: 10 dias
+    vi.setSystemTime(new Date("2026-03-12T03:00:00Z")); // 00h00 do dia 12: suspensão
     expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado!.estado).toBe("SUSPENSA");
   });
 });
@@ -780,7 +773,7 @@ describe("ações administrativas: permissão, justificativa e auditoria", () =>
     await expect(prisma.assinatura.update({ where: { id: c.assinaturaId }, data: { override_estado: "LIBERADA", override_motivo: "justificativa longa o bastante", override_por: ids.usuarioAdmin } })).rejects.toThrow(); // sem data limite
   });
 
-  it("alterar preço/tolerância de plano é auditado e NÃO altera contratos já existentes (snapshot)", async () => {
+  it("alterar preço de plano é auditado e NÃO altera contratos já existentes (snapshot)", async () => {
     const c = await contratar("ANUAL", "2026-03-04");
     await definirPlano({ codigo: "ANUAL", valorCentavos: 99900, adesaoCentavos: 5000, adminId: ids.usuarioAdmin, motivo: "reajuste aprovado pela diretoria" });
     expect((await prisma.contrato.findUniqueOrThrow({ where: { id: c.contratoId } })).valor_mensal_centavos).toBe(VALOR_ANUAL);
@@ -788,7 +781,6 @@ describe("ações administrativas: permissão, justificativa e auditoria", () =>
     const h = await prisma.licencaHistorico.findFirstOrThrow({ where: { acao: "PLANO_ALTERADO" } });
     expect(h.assinatura_id).toBeNull();
     expect(h.detalhes).toMatchObject({ plano: "ANUAL", antes: { valor: VALOR_ANUAL }, depois: { valor: 99900 } });
-    await expect(definirPlano({ codigo: "ANUAL", valorCentavos: 100, diasAvisoAtraso: 10, diasSuspensao: 5, adminId: ids.usuarioAdmin, motivo: "tolerância inválida aqui" })).rejects.toMatchObject({ codigo: "TOLERANCIA_INVALIDA" });
   });
 });
 
@@ -957,15 +949,16 @@ describe("isolamento entre clientes (organizações)", () => {
     const b0 = await contratarPlano({ organizacaoId: org2, planoCodigo: "ANUAL", nome: "Outro Cliente", documento: "11222333000181", usuarioId: null, ip: null, api });
     const b = { ...b0, subId: (await prisma.contrato.findUniqueOrThrow({ where: { id: b0.contratoId } })).asaas_subscription_id! };
 
-    hoje("2026-03-20"); // A está suspensa (16 dias); B está no 2º dia de atraso (só aviso)
+    hoje("2026-03-20"); // A está suspensa (16 dias); B está no 2º dia de atraso (tolerância)
     const avA = await avaliarOrganizacao(ids.org, { conciliar: false });
     const avB = await avaliarOrganizacao(org2, { conciliar: false });
     expect(avA.resultado!.estado).toBe("SUSPENSA");
-    expect(avB.resultado).toMatchObject({ estado: "PAGAMENTO_PENDENTE", acesso: "LIBERADO" });
+    expect(avB.resultado).toMatchObject({ estado: "EM_TOLERANCIA", acesso: "LIBERADO" });
     expect(avA.contexto!.cobrancas.every((x) => x.assinatura_id === a.assinaturaId)).toBe(true);
     expect(avB.contexto!.cobrancas).toHaveLength(12);
     expect(avB.contexto!.cobrancas.every((x) => x.assinatura_id === b.assinaturaId)).toBe(true);
-    expect(await notifs(b.assinaturaId)).toEqual(["PAGAMENTO_PENDENTE"]); // sem suspensão: o atraso da A não contamina a B
+    expect(await notifs(b.assinaturaId)).not.toContain("SUSPENSAO"); // sem suspensão: o atraso da A não contamina a B
+    expect(await notifs(b.assinaturaId)).toContain("SEGUNDO_AVISO");
     expect(await notifs(a.assinaturaId)).toContain("SUSPENSAO");
 
     // pagamento da B nunca toca na A
@@ -989,13 +982,17 @@ describe("isolamento entre clientes (organizações)", () => {
     hoje("2026-03-10");
     await avaliarOrganizacao(ids.org, { conciliar: false });
     await avaliarOrganizacao(org2, { conciliar: false });
-    const dela = await prisma.licencaNotificacao.findMany({ where: { assinatura_id: b.assinaturaId } });
-    const minha = await prisma.licencaNotificacao.findMany({ where: { assinatura_id: a.assinaturaId } });
+    const dela = await prisma.licencaNotificacao.findMany({ where: { assinatura_id: b.assinaturaId, destino: "CLIENTE" } });
+    const minha = await prisma.licencaNotificacao.findMany({ where: { assinatura_id: a.assinaturaId, destino: "CLIENTE" } });
     expect(dela.length).toBeGreaterThan(0);
     await entrarComo("admin@loja.com");
     await marcarNotificacoesLidasAction([...dela.map((n) => n.id), ...minha.map((n) => n.id)]);
-    expect((await prisma.licencaNotificacao.findMany({ where: { assinatura_id: a.assinaturaId } })).every((n) => n.lida_em !== null)).toBe(true);
+    expect((await prisma.licencaNotificacao.findMany({ where: { assinatura_id: a.assinaturaId, destino: "CLIENTE" } })).every((n) => n.lida_em !== null)).toBe(true);
     expect((await prisma.licencaNotificacao.findMany({ where: { assinatura_id: b.assinaturaId } })).every((n) => n.lida_em === null)).toBe(true);
+    // avisos da plataforma nunca são marcados pelo cliente, nem pelo id
+    const plat = await prisma.licencaNotificacao.findMany({ where: { assinatura_id: a.assinaturaId, destino: "PLATAFORMA" } });
+    await marcarNotificacoesLidasAction(plat.map((n) => n.id));
+    expect((await prisma.licencaNotificacao.findMany({ where: { assinatura_id: a.assinaturaId, destino: "PLATAFORMA" } })).every((n) => n.lida_em === null)).toBe(true);
   });
 });
 
@@ -1008,9 +1005,11 @@ describe("notificações dentro do sistema (sem fingir e-mail)", () => {
       await persistirAvaliacao(c.assinaturaId, "SISTEMA");
     }
     const todas = await prisma.licencaNotificacao.findMany({ where: { assinatura_id: c.assinaturaId } });
-    expect(todas.length).toBe(3);
+    expect(todas.filter((n) => n.destino === "CLIENTE")).toHaveLength(3);
+    expect(todas.filter((n) => n.destino === "PLATAFORMA").map((n) => n.tipo).sort()).toEqual(["INADIMPLENCIA_PLATAFORMA", "SUSPENSAO_PLATAFORMA"]);
     expect(todas.every((n) => n.email_status === "NAO_CONFIGURADO")).toBe(true);
     const painel = await obterPainel();
+    expect(painel.notificacoes).toHaveLength(3); // o painel do cliente não mostra os avisos da plataforma
     expect(painel.notificacoes.every((n) => n.email === "NAO_CONFIGURADO")).toBe(true);
   });
 });
@@ -1197,3 +1196,326 @@ describe("estrutura do banco", () => {
     await expect(prisma.cobranca.create({ data: { contrato_id: randomUUID(), assinatura_id: randomUUID(), numero_parcela: 1, vencimento: new Date(), valor_centavos: 1 } })).rejects.toThrow(); // FK
   });
 });
+
+// =========================================================================== tolerância de 7 dias e cortesia administrativa
+describe("tolerância de 7 dias, falha de cartão e cortesia administrativa", () => {
+  // Parcela 1 vence 2026-03-04 → tolerância 05 a 11/03 → suspensão em 12/03.
+  const VENC = "2026-03-04";
+  const dia = async (id: string, d: string) => {
+    hoje(d);
+    return persistirAvaliacao(id, "SISTEMA");
+  };
+  const donoId = async () => (await prisma.usuario.findUniqueOrThrow({ where: { email: "dono@sysgc.com" } })).id;
+  const notifsPlat = async (assinaturaId: string) => (await prisma.licencaNotificacao.findMany({ where: { assinatura_id: assinaturaId, destino: "PLATAFORMA" }, orderBy: { created_at: "asc" } })).map((n) => n.tipo);
+  const cobranca1 = (contratoId: string) => prisma.cobranca.findFirstOrThrow({ where: { contrato_id: contratoId, numero_parcela: 1 } });
+  const cortesias = (assinaturaId: string) => prisma.licencaCortesia.findMany({ where: { assinatura_id: assinaturaId }, orderBy: { created_at: "asc" } });
+  const recusar = (subId: string, eventoId: string, quando = "2026-03-04 10:00:00") =>
+    pagar(subId, 1, VENC, VALOR_MENSAL / 100, { evento: "PAYMENT_CREDIT_CARD_CAPTURE_REFUSED", status: "PENDING", eventoId, quando });
+
+  async function suspensa(plano: "ANUAL" | "MENSAL" = "MENSAL") {
+    const c = await contratar(plano, VENC);
+    await dia(c.assinaturaId, "2026-03-12");
+    expect(await estadoDaAssinatura(c.assinaturaId)).toBe("SUSPENSA");
+    return c;
+  }
+
+  describe("a regra dos 7 dias", () => {
+    it.each(["MENSAL", "ANUAL"] as const)("%s: vence dia 4 → 05 a 11 liberado, 12 suspensa; a parcela segue devida", async (plano) => {
+      const c = await contratar(plano, VENC);
+      const valor = plano === "MENSAL" ? VALOR_MENSAL : VALOR_ANUAL;
+      expect((await dia(c.assinaturaId, VENC)).resultado).toMatchObject({ estado: "PAGAMENTO_PENDENTE", acesso: "LIBERADO", suspensaoEm: "2026-03-12" });
+      for (const d of ["05", "08", "11"]) expect((await dia(c.assinaturaId, `2026-03-${d}`)).resultado, d).toMatchObject({ estado: "EM_TOLERANCIA", acesso: "LIBERADO" });
+      expect((await dia(c.assinaturaId, "2026-03-12")).resultado).toMatchObject({ estado: "SUSPENSA", acesso: "SOMENTE_ASSINATURA", fimTolerancia: "2026-03-11" });
+      const cob = await cobranca1(c.contratoId);
+      expect(cob).toMatchObject({ status: "PENDENTE", valor_centavos: valor });
+    });
+    it("a tolerância é fixa para todos os planos: as colunas antigas (5/10 dias) não são mais lidas", async () => {
+      await prisma.plano.update({ where: { codigo: "MENSAL" }, data: { dias_aviso_atraso: 1, dias_suspensao: 2 } });
+      const c = await contratar("MENSAL", VENC);
+      expect((await dia(c.assinaturaId, "2026-03-11")).resultado).toMatchObject({ estado: "EM_TOLERANCIA", acesso: "LIBERADO" });
+    });
+    it("pagamento confirmado no sétimo dia regulariza; confirmado depois da suspensão desbloqueia sozinho, com histórico", async () => {
+      const c = await contratar("MENSAL", VENC);
+      await dia(c.assinaturaId, "2026-03-11");
+      expect((await pagar(c.subId, 1, VENC, VALOR_MENSAL / 100, { quando: "2026-03-11 09:00:00" })).http).toBe(200);
+      expect((await dia(c.assinaturaId, "2026-03-12")).resultado!.acesso).toBe("LIBERADO");
+
+      await reiniciarLicenca();
+      const d = await contratar("MENSAL", VENC);
+      await dia(d.assinaturaId, "2026-03-20");
+      expect(await estadoDaAssinatura(d.assinaturaId)).toBe("SUSPENSA");
+      hoje("2026-03-21");
+      await pagar(d.subId, 1, VENC, VALOR_MENSAL / 100, { quando: "2026-03-21 09:00:00" });
+      expect((await prisma.assinatura.findUniqueOrThrow({ where: { id: d.assinaturaId } })).estado).not.toBe("SUSPENSA");
+      expect(await notifs(d.assinaturaId)).toEqual(expect.arrayContaining(["SUSPENSAO", "PAGAMENTO_CONFIRMADO", "REATIVACAO"]));
+    });
+  });
+
+  describe("cartão recusado, cancelado, expirado ou cobrança automática que falhou", () => {
+    it("recusa é FALHA DE PAGAMENTO: o contrato e a recorrência continuam; a parcela fica pendente; nada é cancelado ou apagado", async () => {
+      const c = await contratar("MENSAL", VENC);
+      expect((await recusar(c.subId, "evt_rec1")).http).toBe(200);
+      const cob = await cobranca1(c.contratoId);
+      expect(cob.status).toBe("RECUSADA");
+      const contrato = await prisma.contrato.findUniqueOrThrow({ where: { id: c.contratoId } });
+      expect(contrato.status).not.toBe("CANCELADO");
+      expect(contrato.asaas_subscription_id).toBe(c.subId);
+      expect((await prisma.assinatura.findUniqueOrThrow({ where: { id: c.assinaturaId } })).estado).not.toBe("CANCELADA");
+      expect(api.cancelamentos).toEqual([]); // nada foi cancelado no Asaas
+      expect(await prisma.cobranca.count({ where: { contrato_id: c.contratoId } })).toBe(1); // nada apagado nem criado
+      hoje("2026-03-06");
+      expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado).toMatchObject({ estado: "EM_TOLERANCIA", acesso: "LIBERADO" });
+      hoje("2026-03-12");
+      expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado).toMatchObject({ estado: "SUSPENSA" });
+      expect((await cobranca1(c.contratoId)).status).toBe("RECUSADA"); // a dívida continua
+    });
+
+    it("cliente é orientado (vencimento, valor, 7 dias, data exata da suspensão) e a plataforma é avisada; sem duplicar com evento repetido", async () => {
+      const c = await contratar("MENSAL", VENC);
+      await recusar(c.subId, "evt_rec1");
+      await recusar(c.subId, "evt_rec1"); // mesmo id: idempotente
+      await recusar(c.subId, "evt_rec2", "2026-03-04 10:00:00"); // outro id, mesmo fato
+      for (let i = 0; i < 3; i++) await dia(c.assinaturaId, "2026-03-06");
+      const n = await prisma.licencaNotificacao.findMany({ where: { assinatura_id: c.assinaturaId } });
+      const falha = n.filter((x) => x.tipo === "FALHA_PAGAMENTO");
+      expect(falha).toHaveLength(1);
+      expect(falha[0].destino).toBe("CLIENTE");
+      expect(falha[0].mensagem).toMatch(/04\/03\/2026/);
+      expect(falha[0].mensagem).toMatch(/R\$ 150,00/);
+      expect(falha[0].mensagem).toMatch(/7 dias corridos/);
+      expect(falha[0].mensagem).toMatch(/12\/03\/2026/);
+      expect(falha[0].mensagem).toMatch(/Atualize o cartão/);
+      const plat = n.filter((x) => x.destino === "PLATAFORMA" && x.tipo === "INADIMPLENCIA_PLATAFORMA");
+      expect(plat).toHaveLength(1);
+      expect(plat[0].mensagem).toMatch(/Conveniência União/);
+      expect(plat[0].mensagem).toMatch(/parcela 1/);
+      expect(plat[0].mensagem).toMatch(/recusada/);
+      expect(plat[0].mensagem).toMatch(/sem prazo de cortesia/);
+      expect(n.every((x) => x.email_status === "NAO_CONFIGURADO")).toBe(true);
+    });
+
+    it("tentativa de cobrança, cadastro/atualização de cartão e eventos informativos NUNCA quitam nem desbloqueiam", async () => {
+      const c = await suspensa();
+      hoje("2026-03-13");
+      await recusar(c.subId, "evt_rec1", "2026-03-13 09:00:00");
+      await pagar(c.subId, 1, VENC, VALOR_MENSAL / 100, { evento: "PAYMENT_UPDATED", status: "PENDING", quando: "2026-03-13 09:05:00" });
+      await pagar(c.subId, 1, VENC, VALOR_MENSAL / 100, { evento: "PAYMENT_OVERDUE", status: "OVERDUE", quando: "2026-03-13 09:06:00" });
+      await pagar(c.subId, 1, VENC, VALOR_MENSAL / 100, { evento: "PAYMENT_CONFIRMED", status: "PENDING", quando: "2026-03-13 09:07:00" }); // evento "de pagamento" sem status de pago
+      const cob = await cobranca1(c.contratoId);
+      expect(cob.status).not.toBe("CONFIRMADA");
+      expect(cob.paga_em).toBeNull();
+      expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado).toMatchObject({ estado: "SUSPENSA", acesso: "SOMENTE_ASSINATURA" });
+    });
+
+    it("webhook fora de ordem: recusa ATRASADA não desfaz um pagamento já confirmado", async () => {
+      const c = await contratar("MENSAL", VENC);
+      hoje("2026-03-05");
+      await pagar(c.subId, 1, VENC, VALOR_MENSAL / 100, { quando: "2026-03-05 10:05:00" });
+      await recusar(c.subId, "evt_velho", "2026-03-05 10:00:00"); // chega depois, mas é mais antigo
+      expect((await cobranca1(c.contratoId)).status).toBe("CONFIRMADA");
+      expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado!.acesso).toBe("LIBERADO");
+    });
+
+    it("pagamento confirmado pelo Asaas depois da recusa (cartão novo) quita e desbloqueia, preservando o histórico", async () => {
+      const c = await contratar("MENSAL", VENC);
+      await recusar(c.subId, "evt_rec1");
+      await dia(c.assinaturaId, "2026-03-12");
+      expect(await estadoDaAssinatura(c.assinaturaId)).toBe("SUSPENSA");
+      hoje("2026-03-13");
+      await pagar(c.subId, 1, VENC, VALOR_MENSAL / 100, { quando: "2026-03-13 09:00:00" });
+      expect((await cobranca1(c.contratoId)).status).toBe("CONFIRMADA");
+      expect((await prisma.assinatura.findUniqueOrThrow({ where: { id: c.assinaturaId } })).estado).not.toBe("SUSPENSA");
+      expect(await notifs(c.assinaturaId)).toEqual(expect.arrayContaining(["FALHA_PAGAMENTO", "SUSPENSAO", "PAGAMENTO_CONFIRMADO", "REATIVACAO"]));
+    });
+
+    it("falha de comunicação com o Asaas no 8º dia: suspensão adiada; webhook atrasado depois recupera o pagamento", async () => {
+      process.env.ASAAS_API_KEY = "k";
+      const c = await contratar("MENSAL", VENC);
+      api.falha = transitorio();
+      hoje("2026-03-12");
+      expect((await avaliarOrganizacao(ids.org, { api })).resultado).toMatchObject({ estado: "EM_TOLERANCIA", acesso: "LIBERADO", suspensaoAdiadaPorVerificacao: true });
+      expect((await cobranca1(c.contratoId)).status).toBe("PENDENTE"); // nem paga nem inadimplência presumida
+      api.falha = null;
+      api.pagamentos = [{ id: "pay_r", subscription: c.subId, status: "RECEIVED", value: VALOR_MENSAL / 100, dueDate: VENC, paymentDate: "2026-03-10" }];
+      hoje("2026-03-13");
+      const av = await avaliarOrganizacao(ids.org, { api });
+      expect(av.resultado!.acesso).toBe("LIBERADO");
+      expect((await cobranca1(c.contratoId)).status).toBe("CONFIRMADA"); // conciliação de pagamento aprovado com webhook atrasado
+    });
+  });
+
+  describe("prazo adicional de cortesia", () => {
+    it("ANTES do fim da tolerância: nova data-limite, auditoria imutável, notificação ao cliente; nada financeiro muda", async () => {
+      const c = await contratar("MENSAL", VENC);
+      await dia(c.assinaturaId, "2026-03-10");
+      const antes = { cob: await cobranca1(c.contratoId), contrato: await prisma.contrato.findUniqueOrThrow({ where: { id: c.contratoId } }), total: await prisma.cobranca.count({ where: { assinatura_id: c.assinaturaId } }) };
+      const dono = await donoId();
+      const r = await concederCortesia({ assinaturaId: c.assinaturaId, dias: 5, justificativa: "cliente pediu mais prazo para trocar o cartão", adminId: dono });
+      expect(r).toMatchObject({ limiteAnterior: "2026-03-11", limiteResultante: "2026-03-16", suspensaoEfetivaEm: "2026-03-17" });
+      expect((await dia(c.assinaturaId, "2026-03-16")).resultado).toMatchObject({ acesso: "LIBERADO", cortesiaAte: "2026-03-16", suspensaoEm: "2026-03-17", suspensaoPadraoEm: "2026-03-12" });
+      expect((await dia(c.assinaturaId, "2026-03-17")).resultado).toMatchObject({ estado: "SUSPENSA", acesso: "SOMENTE_ASSINATURA" });
+
+      const [linha] = await cortesias(c.assinaturaId);
+      expect(linha).toMatchObject({ dias: 5, concedida_por: dono, justificativa: "cliente pediu mais prazo para trocar o cartão" });
+      expect(dia_(linha.vencimento_original)).toBe(VENC);
+      expect(dia_(linha.fim_tolerancia)).toBe("2026-03-11");
+      const h = await prisma.licencaHistorico.findFirstOrThrow({ where: { acao: "CORTESIA_CONCEDIDA" } });
+      expect(h).toMatchObject({ origem: "ADMIN", usuario_id: dono, assinatura_id: c.assinaturaId });
+      expect(h.motivo).toMatch(/trocar o cartão/);
+      expect(await notifs(c.assinaturaId)).toContain("CORTESIA");
+      const msg = (await prisma.licencaNotificacao.findFirstOrThrow({ where: { assinatura_id: c.assinaturaId, tipo: "CORTESIA" } })).mensagem;
+      expect(msg).toMatch(/16\/03\/2026/);
+      expect(msg).toMatch(/17\/03\/2026/);
+      expect(msg).toMatch(/não quita/);
+
+      // a cortesia não tocou em dívida, valor, vencimento, contrato, parcelas nem Asaas
+      const depois = await cobranca1(c.contratoId);
+      expect(depois).toMatchObject({ status: antes.cob.status, valor_centavos: antes.cob.valor_centavos, vencimento: antes.cob.vencimento, asaas_payment_id: antes.cob.asaas_payment_id });
+      const contrato = await prisma.contrato.findUniqueOrThrow({ where: { id: c.contratoId } });
+      expect(contrato).toMatchObject({ inicio: antes.contrato.inicio, fim: antes.contrato.fim, valor_mensal_centavos: antes.contrato.valor_mensal_centavos, asaas_subscription_id: antes.contrato.asaas_subscription_id });
+      expect(contrato.status).not.toBe("CANCELADO");
+      expect(await prisma.cobranca.count({ where: { assinatura_id: c.assinaturaId } })).toBe(antes.total);
+      expect(api.cancelamentos).toEqual([]);
+      // e não é pagamento
+      expect(await notifs(c.assinaturaId)).not.toContain("PAGAMENTO_CONFIRMADO");
+    });
+
+    it("DEPOIS da suspensão: restabelece o acesso pelos dias concedidos sem pagar a parcela; ao expirar, suspende de novo", async () => {
+      const c = await suspensa();
+      const dono = await donoId();
+      hoje("2026-03-20");
+      const r = await concederCortesia({ assinaturaId: c.assinaturaId, dias: 3, justificativa: "negociação de pagamento em andamento", adminId: dono });
+      expect(r.limiteAnterior).toBe("2026-03-11");
+      expect(r.limiteResultante).toBe("2026-03-23"); // a base é HOJE: a cortesia tem efeito real
+      const av = await persistirAvaliacao(c.assinaturaId, "SISTEMA");
+      expect(av.resultado).toMatchObject({ estado: "EM_TOLERANCIA", acesso: "LIBERADO", cortesiaVigente: true });
+      expect((await cobranca1(c.contratoId)).status).toBe("PENDENTE");
+      const reativ = await prisma.licencaNotificacao.findFirstOrThrow({ where: { assinatura_id: c.assinaturaId, tipo: "REATIVACAO" } });
+      expect(reativ.mensagem).toMatch(/cortesia/);
+      expect(reativ.mensagem).not.toMatch(/pagamento foi confirmado/);
+      expect((await dia(c.assinaturaId, "2026-03-23")).resultado!.acesso).toBe("LIBERADO");
+      expect((await dia(c.assinaturaId, "2026-03-24")).resultado).toMatchObject({ estado: "SUSPENSA", acesso: "SOMENTE_ASSINATURA" });
+      expect((await cobranca1(c.contratoId)).status).toBe("PENDENTE"); // dívida intacta
+    });
+
+    it("concessões sucessivas preservam cada registro e acumulam a data-limite", async () => {
+      const c = await contratar("MENSAL", VENC);
+      const dono = await donoId();
+      hoje("2026-03-10");
+      await concederCortesia({ assinaturaId: c.assinaturaId, dias: 2, justificativa: "primeira concessão de teste", adminId: dono });
+      hoje("2026-03-12");
+      const r2 = await concederCortesia({ assinaturaId: c.assinaturaId, dias: 4, justificativa: "segunda concessão de teste", adminId: dono });
+      expect(r2).toMatchObject({ limiteAnterior: "2026-03-13", limiteResultante: "2026-03-17" });
+      const todas = await cortesias(c.assinaturaId);
+      expect(todas.map((x) => [x.dias, dia_(x.limite_anterior), dia_(x.limite_resultante)])).toEqual([
+        [2, "2026-03-11", "2026-03-13"],
+        [4, "2026-03-13", "2026-03-17"],
+      ]);
+      expect((await dia(c.assinaturaId, "2026-03-17")).resultado!.acesso).toBe("LIBERADO");
+      expect((await dia(c.assinaturaId, "2026-03-18")).resultado!.acesso).toBe("SOMENTE_ASSINATURA");
+      expect(await prisma.licencaHistorico.count({ where: { acao: "CORTESIA_CONCEDIDA" } })).toBe(2);
+    });
+
+    it("pagamento durante a cortesia quita normalmente; a cortesia e a auditoria permanecem", async () => {
+      const c = await contratar("MENSAL", VENC);
+      const dono = await donoId();
+      hoje("2026-03-11");
+      await concederCortesia({ assinaturaId: c.assinaturaId, dias: 5, justificativa: "prazo para o cliente regularizar", adminId: dono });
+      hoje("2026-03-14");
+      await pagar(c.subId, 1, VENC, VALOR_MENSAL / 100, { quando: "2026-03-14 09:00:00" });
+      expect((await cobranca1(c.contratoId)).status).toBe("CONFIRMADA");
+      expect((await dia(c.assinaturaId, "2026-03-30")).resultado!.acesso).toBe("LIBERADO"); // a próxima parcela só vence em abril
+      expect(await cortesias(c.assinaturaId)).toHaveLength(1);
+      expect(await prisma.licencaHistorico.count({ where: { acao: "CORTESIA_CONCEDIDA" } })).toBe(1);
+    });
+
+    it("justificativa obrigatória, dias válidos, só para parcela vencida e ainda devida", async () => {
+      const c = await contratar("ANUAL", VENC);
+      const dono = await donoId();
+      hoje("2026-03-10");
+      await expect(concederCortesia({ assinaturaId: c.assinaturaId, dias: 3, justificativa: "curta", adminId: dono })).rejects.toMatchObject({ codigo: "JUSTIFICATIVA_OBRIGATORIA" });
+      await expect(concederCortesia({ assinaturaId: c.assinaturaId, dias: 3, justificativa: "          ", adminId: dono })).rejects.toMatchObject({ codigo: "JUSTIFICATIVA_OBRIGATORIA" });
+      for (const dias of [0, -2, 1.5, 366, Number.NaN]) {
+        await expect(concederCortesia({ assinaturaId: c.assinaturaId, dias, justificativa: "justificativa suficiente aqui", adminId: dono }), String(dias)).rejects.toMatchObject({ codigo: "DIAS_INVALIDOS" });
+      }
+      const futura = await prisma.cobranca.findFirstOrThrow({ where: { contrato_id: c.contratoId, numero_parcela: 2 } });
+      await expect(concederCortesia({ assinaturaId: c.assinaturaId, cobrancaId: futura.id, dias: 3, justificativa: "justificativa suficiente aqui", adminId: dono })).rejects.toMatchObject({ codigo: "PARCELA_NAO_VENCIDA" });
+      await pagar(c.subId, 1, VENC, VALOR_ANUAL / 100, { quando: "2026-03-10 09:00:00" });
+      const paga = await cobranca1(c.contratoId);
+      await expect(concederCortesia({ assinaturaId: c.assinaturaId, cobrancaId: paga.id, dias: 3, justificativa: "justificativa suficiente aqui", adminId: dono })).rejects.toMatchObject({ codigo: "SEM_DIVIDA" });
+      await expect(concederCortesia({ assinaturaId: randomUUID(), dias: 3, justificativa: "justificativa suficiente aqui", adminId: dono })).rejects.toMatchObject({ codigo: "ASSINATURA_INEXISTENTE" });
+      expect(await cortesias(c.assinaturaId)).toHaveLength(0);
+      expect(await prisma.licencaHistorico.count({ where: { acao: "CORTESIA_CONCEDIDA" } })).toBe(0);
+    });
+
+    it("auditoria IMUTÁVEL: o banco recusa alterar ou apagar uma concessão e justificativa vazia", async () => {
+      const c = await contratar("MENSAL", VENC);
+      hoje("2026-03-10");
+      await concederCortesia({ assinaturaId: c.assinaturaId, dias: 3, justificativa: "concessão para teste de imutabilidade", adminId: await donoId() });
+      const [x] = await cortesias(c.assinaturaId);
+      await expect(prisma.licencaCortesia.update({ where: { id: x.id }, data: { dias: 99 } })).rejects.toThrow();
+      await expect(prisma.licencaCortesia.delete({ where: { id: x.id } })).rejects.toThrow();
+      await expect(prisma.licencaCortesia.deleteMany({})).rejects.toThrow();
+      await expect(prisma.licencaCortesia.create({ data: { assinatura_id: c.assinaturaId, cobranca_id: x.cobranca_id, dias: 1, justificativa: "  curta ", concedida_por: x.concedida_por, vencimento_original: x.vencimento_original, fim_tolerancia: x.fim_tolerancia, limite_anterior: x.limite_resultante, limite_resultante: x.limite_resultante } })).rejects.toThrow();
+      expect((await cortesias(c.assinaturaId))[0]).toMatchObject({ dias: 3 });
+    });
+
+    it("permissão: só o administrador da plataforma concede; o responsável gravado é o da SESSÃO", async () => {
+      const c = await contratar("MENSAL", VENC);
+      hoje("2026-03-10");
+      const entrada = { assinaturaId: c.assinaturaId, dias: 2, justificativa: "tentativa de concessão de teste" };
+      await entrarComo("op@loja.com");
+      expect((await concederCortesiaAction(entrada)).sucesso).toBe(false);
+      await entrarComo("admin@loja.com"); // administrador da LOJA não pode dar cortesia à própria assinatura
+      expect(await concederCortesiaAction(entrada)).toMatchObject({ sucesso: false, erro: expect.stringMatching(/plataforma/i) });
+      expect(await cortesias(c.assinaturaId)).toHaveLength(0);
+      await entrarComo("dono@sysgc.com");
+      const r = await concederCortesiaAction({ ...entrada, concedidaPor: "outra-pessoa" } as typeof entrada);
+      expect(r).toMatchObject({ sucesso: true, suspensaoEfetivaEm: "2026-03-14" });
+      expect((await cortesias(c.assinaturaId))[0].concedida_por).toBe(await donoId());
+      expect(await concederCortesiaAction({ ...entrada, justificativa: "x" })).toMatchObject({ sucesso: false });
+    });
+
+    it("não altera o prazo mínimo de 12 meses do Plano B nem libera o cancelamento", async () => {
+      const c = await contratar("MENSAL", VENC);
+      hoje("2026-03-10");
+      await concederCortesia({ assinaturaId: c.assinaturaId, dias: 30, justificativa: "prazo para regularização do cartão", adminId: await donoId() });
+      const contrato = await prisma.contrato.findUniqueOrThrow({ where: { id: c.contratoId } });
+      expect(prazoMinimoAte(dia_(contrato.inicio))).toBe("2027-03-04");
+      await expect(solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "quero cancelar", api })).rejects.toMatchObject({ codigo: "PRAZO_MINIMO" });
+    });
+
+    it("a área da plataforma mostra os 4 marcos (vencimento, fim da tolerância, cortesia, suspensão), quem concedeu, e os avisos; o cliente não vê os avisos da plataforma", async () => {
+      const c = await contratar("MENSAL", VENC);
+      await recusar(c.subId, "evt_rec1");
+      hoje("2026-03-10");
+      await persistirAvaliacao(c.assinaturaId, "SISTEMA");
+      await concederCortesia({ assinaturaId: c.assinaturaId, dias: 5, justificativa: "cliente trocando o cartão no banco", adminId: await donoId() });
+      const [linha] = await listarAssinaturasPlataforma();
+      expect(linha.inadimplencia).toMatchObject({
+        parcela: 1, recusada: true, vencimento: VENC, diasAtraso: 6, diasTolerancia: 7, fimTolerancia: "2026-03-11", cortesiaAte: "2026-03-16", suspensaoEfetivaEm: "2026-03-17", suspensa: false,
+      });
+      expect(linha.inadimplencia!.cortesias).toHaveLength(1);
+      expect(linha.inadimplencia!.cortesias[0]).toMatchObject({ dias: 5, concedidaPorNome: "Dono SYSGC", limiteResultante: "2026-03-16" });
+
+      await entrarComo("dono@sysgc.com");
+      const r = await listarPlataformaAction();
+      expect(r.notificacoes!.map((n) => n.tipo)).toContain("INADIMPLENCIA_PLATAFORMA");
+      expect(r.notificacoes!.every((n) => n.organizacao === "Conveniência União")).toBe(true);
+
+      const painel = await obterPainel();
+      expect(painel.notificacoes.map((n) => n.tipo)).toEqual(expect.arrayContaining(["FALHA_PAGAMENTO", "CORTESIA"]));
+      expect(painel.notificacoes.some((n) => n.tipo.endsWith("_PLATAFORMA"))).toBe(false);
+      expect(painel.assinatura).toMatchObject({ fimTolerancia: "2026-03-11", cortesiaAte: "2026-03-16", suspensaoEm: "2026-03-17", cobrancaRecusada: true });
+      expect(await notifsPlat(c.assinaturaId)).toEqual(["INADIMPLENCIA_PLATAFORMA"]);
+    });
+
+    it("dados existentes: contrato legado sem nenhuma cortesia segue a regra normal", async () => {
+      const c = await contratar("ANUAL", VENC);
+      expect(await cortesias(c.assinaturaId)).toHaveLength(0);
+      expect((await dia(c.assinaturaId, "2026-03-12")).resultado).toMatchObject({ estado: "SUSPENSA", cortesiaAte: null, cortesiaVigente: false });
+    });
+  });
+});
+
+const dia_ = (d: Date) => d.toISOString().slice(0, 10);

@@ -522,8 +522,8 @@ model Plano {
   meses_contrato    Int? // ANUAL = 12; MENSAL = null (prazo indeterminado)
   valor_centavos    Int? // null = preço AINDA NÃO DEFINIDO (não há contratação enquanto for null)
   adesao_centavos   Int? // taxa de implantação/adesão: null = não existe; nunca é somada à mensalidade
-  dias_aviso_atraso Int      @default(5) // dias corridos de atraso para o segundo aviso
-  dias_suspensao    Int      @default(10) // dias corridos de atraso para suspender o acesso
+  dias_aviso_atraso Int      @default(5) // LEGADO (regra antiga 5/10): NÃO é lido; a tolerância é fixa em 7 dias (lib/licenca/politica.ts)
+  dias_suspensao    Int      @default(10) // LEGADO: NÃO é lido (ver acima)
   politica_validada Boolean  @default(false) // a tolerância deste plano foi aprovada comercialmente?
   ativo             Boolean  @default(true)
   created_at        DateTime @default(now()) @db.Timestamptz(6)
@@ -560,6 +560,7 @@ model Assinatura {
   cobrancas    Cobranca[]
   historico    LicencaHistorico[]
   notificacoes LicencaNotificacao[]
+  cortesias    LicencaCortesia[]
 
   @@index([organizacao_id])
   @@map("assinaturas")
@@ -607,6 +608,7 @@ model Cobranca {
 
   contrato   Contrato   @relation(fields: [contrato_id], references: [id])
   assinatura Assinatura @relation(fields: [assinatura_id], references: [id])
+  cortesias  LicencaCortesia[]
 
   @@unique([contrato_id, numero_parcela])
   @@index([assinatura_id, status])
@@ -664,6 +666,7 @@ model LicencaNotificacao {
   mensagem       String
   lida_em        DateTime? @db.Timestamptz(6)
   email_status   String    @default("NAO_CONFIGURADO") // NAO_CONFIGURADO | ENVIADO | FALHA — nunca finge envio
+  destino        String    @default("CLIENTE") // CLIENTE | PLATAFORMA (administração do SaaS)
   created_at     DateTime  @default(now()) @db.Timestamptz(6)
 
   organizacao Organizacao @relation(fields: [organizacao_id], references: [id])
@@ -672,4 +675,27 @@ model LicencaNotificacao {
   @@unique([assinatura_id, chave])
   @@index([organizacao_id, lida_em])
   @@map("licenca_notificacoes")
+}
+
+/// Prazo adicional de cortesia concedido pela administração da plataforma. Somente acréscimo (trigger no banco):
+/// cada concessão é preservada; a data-limite efetiva é a maior `limite_resultante` da cobrança.
+model LicencaCortesia {
+  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assinatura_id       String   @db.Uuid
+  cobranca_id         String   @db.Uuid
+  dias                Int
+  justificativa       String
+  concedida_por       String   @db.Uuid
+  vencimento_original DateTime @db.Date
+  fim_tolerancia      DateTime @db.Date
+  limite_anterior     DateTime @db.Date
+  limite_resultante   DateTime @db.Date
+  created_at          DateTime @default(now()) @db.Timestamptz(6)
+
+  assinatura Assinatura @relation(fields: [assinatura_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  cobranca   Cobranca   @relation(fields: [cobranca_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([assinatura_id, created_at])
+  @@index([cobranca_id])
+  @@map("licenca_cortesias")
 }

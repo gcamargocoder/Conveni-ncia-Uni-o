@@ -134,7 +134,7 @@ export async function marcarNotificacoesLidasAction(ids: string[]): Promise<Resu
     const org = await organizacaoDaInstalacao();
     if (!org || !Array.isArray(ids)) return { sucesso: true };
     // Sempre filtrado pela organização da instalação: ninguém marca notificação de outro cliente.
-    await prisma.licencaNotificacao.updateMany({ where: { organizacao_id: org.id, id: { in: ids.filter((i) => typeof i === "string").slice(0, 100) }, lida_em: null }, data: { lida_em: new Date() } });
+    await prisma.licencaNotificacao.updateMany({ where: { organizacao_id: org.id, destino: "CLIENTE", id: { in: ids.filter((i) => typeof i === "string").slice(0, 100) }, lida_em: null }, data: { lida_em: new Date() } });
     return { sucesso: true };
   } catch (e) {
     return { sucesso: false, erro: erroSeguro(e, "notificações") };

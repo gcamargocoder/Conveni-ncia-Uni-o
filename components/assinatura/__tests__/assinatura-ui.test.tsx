@@ -60,7 +60,7 @@ function painel(extra: Partial<NonNullable<Painel["assinatura"]>> | null, cobran
         : {
             id: "a1", planoCodigo: "ANUAL", planoNome: "Plano anual fechado", tipo: "ANUAL", recorrente: false, prazoMinimoAte: "2027-03-04", podeCancelar: true, valorMensalCentavos: 12000, estado: "ATIVA", acesso: "LIBERADO",
             mensagem: "Assinatura ativa.", avisoNivel: 0, ciclo: 1, inicio: "2026-03-04", fim: "2027-03-04", proximoVencimento: "2026-09-04",
-            parcelasPagas: 5, parcelasPrevistas: 12, parcelasPendentes: 7, diasAtraso: null, diasRestantesParaSuspensao: null, suspensaoEm: null,
+            parcelasPagas: 5, parcelasPrevistas: 12, parcelasPendentes: 7, diasAtraso: null, diasRestantesParaSuspensao: null, suspensaoEm: null, fimTolerancia: null, cortesiaAte: null, cortesiaVigente: false, cobrancaRecusada: false,
             avisoRenovacao: false, diasParaFim: 200, podeRenovar: false, cancelamentoSolicitado: false, cancelamentoEfetivoEm: null, integracaoPendente: false, liberadoManualmente: false,
             ...extra,
           },
@@ -154,6 +154,25 @@ describe("tela Assinatura — o que o cliente vê", () => {
     expect(html).toContain("A primeira mensalidade vence no dia da contratação");
     expect(html).toContain("sem possibilidade de cancelar a recorrência nesse período");
     expect(html).toContain("renovação nunca é automática");
+  });
+  it("inadimplência: mostra fim dos 7 dias, cortesia e data efetiva de suspensão; cartão recusado explica que o contrato segue vigente", () => {
+    const html = render(painel({ estado: "EM_TOLERANCIA", avisoNivel: 2, diasAtraso: 3, fimTolerancia: "2026-04-22", suspensaoEm: "2026-04-28", cortesiaAte: "2026-04-27", cortesiaVigente: false, cobrancaRecusada: true }));
+    expect(html).toContain("prazos-inadimplencia");
+    expect(html).toContain("A cobrança automática não foi aprovada");
+    expect(html).toContain("Isso não cancela o contrato");
+    expect(html).toContain("22/04/2026");
+    expect(html).toContain("27/04/2026");
+    expect(html).toContain("28/04/2026");
+  });
+  it("sem atraso: o bloco de prazos de inadimplência não aparece", () => {
+    expect(render(painel({}))).not.toContain("prazos-inadimplencia");
+  });
+  it("condições descrevem os 7 dias corridos, o exemplo dia 15/23 e a cortesia sem quitação", () => {
+    const html = render(painel({}));
+    expect(html).toContain("7 dias corridos de tolerância");
+    expect(html).toContain("vence dia 15: tolerância de 16 a 22, suspensão no dia 23");
+    expect(html).toContain("não quita a parcela");
+    expect(html).not.toContain("Com 10 dias de atraso");
   });
   it("modo de implantação (licenciamento desligado): avisa que nada é bloqueado", () => {
     expect(render({ ...painel({}), licenciamentoAtivo: false })).toContain("nenhum acesso é bloqueado");
