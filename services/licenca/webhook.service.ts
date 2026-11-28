@@ -5,6 +5,13 @@ import { tokenDoWebhook } from "@/lib/licenca/config";
 import { acaoDoEventoDeCobranca, instanteDoEvento, validarCorpoWebhook, type EventoAsaasBruto } from "@/lib/licenca/asaas-eventos";
 import { aplicarPagamento, lerPagamento } from "./pagamentos";
 import { persistirAvaliacao, registrarHistorico } from "./nucleo";
+import { haCheckoutPendente, tratarEventoDeCheckout, vincularAssinaturaDoCheckout } from "./checkout.service";
+import type { AsaasApi } from "./asaas.client";
+
+/** Dependências injetáveis (testes): o cliente do Asaas usado para resolver a que contratação uma assinatura pertence. */
+export interface OpcoesWebhook {
+  api?: AsaasApi;
+}
 
 /**
  * Webhook do Asaas. Fluxo: autentica (token em tempo constante) → valida a forma → PERSISTE o evento (UNIQUE no id do
@@ -40,7 +47,7 @@ export function autenticarWebhook(tokenRecebido: string | null): RespostaWebhook
   return null;
 }
 
-export async function receberWebhook(tokenRecebido: string | null, corpoBruto: string): Promise<RespostaWebhook> {
+export async function receberWebhook(tokenRecebido: string | null, corpoBruto: string, opcoes: OpcoesWebhook = {}): Promise<RespostaWebhook> {
   const negado = autenticarWebhook(tokenRecebido);
   if (negado) return negado;
   if (corpoBruto.length === 0 || corpoBruto.length > LIMITE_CORPO) return { http: 400, erro: "corpo inválido" };
@@ -74,7 +81,7 @@ export async function receberWebhook(tokenRecebido: string | null, corpoBruto: s
       // Duplicado: já gravado. Se ficou pela metade (RECEBIDO/ERRO), tenta processar de novo; senão só confirma.
       const existente = await prisma.eventoAsaas.findUnique({ where: { asaas_event_id: evento.id } });
       if (existente && (existente.status === "RECEBIDO" || existente.status === "ERRO")) {
-        await processarEventoGravado(existente.id);
+        await processarEventoGravado(existente.id, opcoes);
         return { http: 200, status: "processado" };
       }
       return { http: 200, status: "duplicado" };
@@ -84,12 +91,28 @@ export async function receberWebhook(tokenRecebido: string | null, corpoBruto: s
     return { http: 500, erro: "falha ao gravar o evento" };
   }
 
-  const status = await processarEventoGravado(id);
+  const status = await processarEventoGravado(id, opcoes);
   return { http: 200, status: status === "IGNORADO" ? "ignorado" : status === "ERRO" ? "erro_registrado" : "processado" };
 }
 
+/**
+ * Reprocessa eventos que terminaram em ERRO (ex.: o Asaas estava fora do ar quando precisamos resolver a que contratação uma assinatura
+ * pertence). O Asaas só reenvia quando NÃO recebe 200; como respondemos 200 após gravar, a retomada é nossa. Seguro: tudo é idempotente.
+ */
+export async function reprocessarEventosComErro(opcoes: OpcoesWebhook & { limite?: number } = {}): Promise<number> {
+  const eventos = await prisma.eventoAsaas.findMany({
+    where: { status: "ERRO", tentativas: { lt: 20 }, OR: [{ tipo: { startsWith: "CHECKOUT_" } }, { tipo: { startsWith: "SUBSCRIPTION_" } }, { tipo: { startsWith: "PAYMENT_" } }] },
+    orderBy: { recebido_em: "asc" },
+    take: opcoes.limite ?? 20,
+    select: { id: true },
+  });
+  let ok = 0;
+  for (const e of eventos) if ((await processarEventoGravado(e.id, opcoes)) !== "ERRO") ok++;
+  return ok;
+}
+
 /** Processa (ou reprocessa) um evento JÁ gravado. Reprocessar é seguro: a aplicação é idempotente. */
-export async function processarEventoGravado(eventoId: string): Promise<"PROCESSADO" | "IGNORADO" | "ERRO"> {
+export async function processarEventoGravado(eventoId: string, opcoes: OpcoesWebhook = {}): Promise<"PROCESSADO" | "IGNORADO" | "ERRO"> {
   const gravado = await prisma.eventoAsaas.findUnique({ where: { id: eventoId } });
   if (!gravado) return "ERRO";
   const v = validarCorpoWebhook(gravado.payload);
@@ -98,7 +121,7 @@ export async function processarEventoGravado(eventoId: string): Promise<"PROCESS
 
   try {
     if (!v.ok) throw new Error(v.motivo);
-    const r = await tratarEvento(v.evento, gravado.ocorrido_em ?? gravado.recebido_em);
+    const r = await tratarEvento(v.evento, gravado.ocorrido_em ?? gravado.recebido_em, opcoes);
     status = r.status;
     erro = r.detalhe;
   } catch (e) {
@@ -112,10 +135,33 @@ export async function processarEventoGravado(eventoId: string): Promise<"PROCESS
   return status;
 }
 
-async function tratarEvento(evento: EventoAsaasBruto, instante: Date): Promise<{ status: "PROCESSADO" | "IGNORADO" | "ERRO"; detalhe: string | null }> {
+async function tratarEvento(evento: EventoAsaasBruto, instante: Date, opcoes: OpcoesWebhook): Promise<{ status: "PROCESSADO" | "IGNORADO" | "ERRO"; detalhe: string | null }> {
+  if (evento.event.startsWith("CHECKOUT_")) {
+    const r = await tratarEventoDeCheckout(evento, instante, opcoes);
+    return { status: r.status, detalhe: r.detalhe };
+  }
+
+  if (evento.event === "SUBSCRIPTION_CREATED") {
+    const s = evento.subscription;
+    const id = typeof s?.id === "string" ? s.id : null;
+    if (!id) return { status: "ERRO", detalhe: "SUBSCRIPTION_CREATED sem id da assinatura" };
+    const r = await vincularAssinaturaDoCheckout(
+      { id, customer: typeof s?.customer === "string" ? s.customer : null, value: typeof s?.value === "number" ? s.value : null, cycle: typeof s?.cycle === "string" ? s.cycle : null, externalReference: typeof s?.externalReference === "string" ? s.externalReference : null },
+      { api: opcoes.api, agora: instante }
+    );
+    if (r.resultado === "ERRO") return { status: "ERRO", detalhe: r.detalhe };
+    return { status: r.resultado === "VINCULADA" ? "PROCESSADO" : "IGNORADO", detalhe: r.detalhe };
+  }
+
   if (evento.event.startsWith("PAYMENT_")) {
     const pag = lerPagamento(evento.payment);
     if (!pag) return { status: "ERRO", detalhe: "evento de cobrança sem o objeto payment válido" };
+    // Cobrança de uma assinatura que ainda não está ligada a contrato: se há contratação por Checkout pendente, a ligação vem primeiro
+    // (o evento de cobrança pode chegar ANTES do SUBSCRIPTION_CREATED). Sem como resolver ⇒ ERRO (reprocessável), nunca "não é nossa" por engano.
+    if (pag.subscription && (await haCheckoutPendente()) && !(await prisma.contrato.findUnique({ where: { asaas_subscription_id: pag.subscription }, select: { id: true } }))) {
+      const v2 = await vincularAssinaturaDoCheckout({ id: pag.subscription }, { api: opcoes.api, agora: instante });
+      if (v2.resultado === "ERRO") return { status: "ERRO", detalhe: v2.detalhe };
+    }
     const acao = acaoDoEventoDeCobranca(evento.event, pag.status);
     const r = await aplicarPagamento(pag, acao, instante);
     if (r.assinaturaId) await persistirAvaliacao(r.assinaturaId, "WEBHOOK");

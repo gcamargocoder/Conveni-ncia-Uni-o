@@ -37,8 +37,8 @@ export interface EventoAsaasBruto {
   event: string;
   dateCreated?: string;
   payment?: PagamentoAsaas;
-  subscription?: { id?: unknown; status?: unknown; deleted?: unknown };
-  checkout?: { id?: unknown; status?: unknown };
+  subscription?: { id?: unknown; status?: unknown; deleted?: unknown; customer?: unknown; value?: unknown; cycle?: unknown; externalReference?: unknown };
+  checkout?: { id?: unknown; status?: unknown; link?: unknown; externalReference?: unknown };
 }
 
 export type ResultadoValidacao = { ok: true; evento: EventoAsaasBruto } | { ok: false; motivo: string };

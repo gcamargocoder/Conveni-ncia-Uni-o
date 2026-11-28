@@ -1,5 +1,7 @@
 import { prisma } from "../prisma/client";
 import { licenciamentoAtivo, configAsaas } from "@/lib/licenca/config";
+import { checkoutEmAndamento } from "./checkout.service";
+import { reprocessarEventosComErro } from "./webhook.service";
 import { diferencaDias } from "@/lib/licenca/cronograma";
 import { CONFIG_PADRAO } from "@/lib/licenca/politica";
 import { prazoMinimoAte, prazoMinimoCumprido, ROTULO_PLANO, rotuloDoPlano } from "@/lib/licenca/contrato";
@@ -89,6 +91,8 @@ export interface PainelAssinatura {
   };
   cobrancas: CobrancaPainel[];
   notificacoes: NotificacaoPainel[];
+  /** Contratação pelo Checkout do Asaas em andamento (ainda NÃO é pagamento nem contrato). */
+  checkout: { status: "ABERTO" | "INCERTO" | "PAGO" | "CRIANDO"; planoCodigo: string; link: string | null; expiraEm: string } | null;
 }
 
 export async function obterPainel(): Promise<PainelAssinatura> {
@@ -112,8 +116,17 @@ export async function obterPainel(): Promise<PainelAssinatura> {
     assinatura: null,
     cobrancas: [],
     notificacoes: [],
+    checkout: null,
   };
   if (!org) return base;
+
+  // Contratação por Checkout em andamento: encerra abandonos e retoma eventos que falharam por indisponibilidade do Asaas.
+  const emAndamento = await checkoutEmAndamento(org.id).catch(() => null);
+  if (emAndamento) {
+    if (configAsaas().configurado) await reprocessarEventosComErro().catch(() => 0);
+    const atual = await checkoutEmAndamento(org.id).catch(() => null);
+    if (atual) base.checkout = { status: atual.status as "ABERTO" | "INCERTO" | "PAGO" | "CRIANDO", planoCodigo: atual.plano_codigo, link: atual.status === "ABERTO" ? atual.link : null, expiraEm: atual.expira_em.toISOString() };
+  }
 
   const av = await avaliarOrganizacao(org.id);
   const notifs = await prisma.licencaNotificacao.findMany({ where: { organizacao_id: org.id, destino: "CLIENTE" }, orderBy: { created_at: "desc" }, take: 30 });

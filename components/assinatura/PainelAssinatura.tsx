@@ -13,6 +13,7 @@ import { useToast } from "@/components/ui/ToastProvider";
 import type { PainelAssinatura as Painel } from "@/services/licenca/painel.service";
 import {
   atualizarSituacaoPagamentoAction,
+  cancelarCheckoutAction,
   contratarPlanoAction,
   marcarNotificacoesLidasAction,
   renovarContratoAction,
@@ -25,9 +26,11 @@ interface Props {
   painel: Painel;
   ehAdmin: boolean;
   ehPlataforma: boolean;
+  /** Para onde o Asaas devolveu o navegador. Só escolhe a MENSAGEM: nunca confirma pagamento nem libera acesso. */
+  retornoCheckout?: "sucesso" | "cancelado" | "expirado" | null;
 }
 
-export function PainelAssinatura({ painel, ehAdmin, ehPlataforma }: Props) {
+export function PainelAssinatura({ painel, ehAdmin, ehPlataforma, retornoCheckout = null }: Props) {
   const router = useRouter();
   const { mostrar } = useToast();
   const [pendente, iniciar] = useTransition();
@@ -72,6 +75,36 @@ export function PainelAssinatura({ painel, ehAdmin, ehPlataforma }: Props) {
         </Alert>
       )}
       {!ehAdmin && <Alert variante="info">Somente administradores da loja podem contratar, renovar ou cancelar. Você pode acompanhar a situação e pagar as cobranças.</Alert>}
+
+      {retornoCheckout === "sucesso" && !painel.assinatura && (
+        <Alert variante="info" titulo="Pagamento em confirmação" data-testid="retorno-checkout">
+          Recebemos o seu retorno do ambiente de pagamento. Isto ainda NÃO confirma o pagamento: a assinatura e a primeira mensalidade são confirmadas pelo Asaas, o que pode levar alguns minutos. Atualize esta tela em instantes.
+        </Alert>
+      )}
+      {retornoCheckout === "cancelado" && (
+        <Alert variante="warning" titulo="Contratação cancelada" data-testid="retorno-checkout">Você saiu do pagamento sem concluir. Nada foi contratado nem cobrado.</Alert>
+      )}
+      {retornoCheckout === "expirado" && (
+        <Alert variante="warning" titulo="Pagamento expirado" data-testid="retorno-checkout">O tempo do pagamento acabou. Nada foi contratado nem cobrado; escolha o plano para começar de novo.</Alert>
+      )}
+      {painel.checkout && !a && (
+        <Card className="flex flex-col gap-3" data-testid="checkout-em-andamento">
+          <h2 className="text-sm font-semibold text-slate-700">Contratação em andamento</h2>
+          {painel.checkout.status === "PAGO" ? (
+            <p className="text-sm text-slate-700">O Asaas informou o pagamento do checkout. Estamos aguardando a criação da assinatura e a confirmação da primeira mensalidade. Seu acesso não muda até lá.</p>
+          ) : painel.checkout.status === "ABERTO" && painel.checkout.link ? (
+            <>
+              <p className="text-sm text-slate-700">Você iniciou a contratação e ainda não concluiu o pagamento. O link vale até {new Date(painel.checkout.expiraEm).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })}.</p>
+              <div className="flex flex-wrap gap-2">
+                <a href={painel.checkout.link} className="inline-flex"><Button tamanho="md" type="button"><CreditCard className="w-4 h-4" /> Continuar para o pagamento <ExternalLink className="w-3.5 h-3.5" /></Button></a>
+                {ehAdmin && <Button variante="secondary" tamanho="md" disabled={pendente} onClick={() => executar(cancelarCheckoutAction, "Contratação cancelada. Nada foi cobrado.")}>Cancelar contratação</Button>}
+              </div>
+            </>
+          ) : (
+            <p className="text-sm text-slate-700">Não foi possível confirmar o início do pagamento com o Asaas. Para evitar cobrança em duplicidade, aguarde até uma hora ou fale com o suporte.</p>
+          )}
+        </Card>
+      )}
 
       {a ? (
         <>
@@ -217,7 +250,7 @@ export function PainelAssinatura({ painel, ehAdmin, ehPlataforma }: Props) {
           )}
         </>
       ) : (
-        <Contratar painel={painel} ehAdmin={ehAdmin} />
+        !painel.checkout && <Contratar painel={painel} ehAdmin={ehAdmin} />
       )}
 
       {painel.notificacoes.length > 0 && (
@@ -327,9 +360,10 @@ function Contratar({ painel, ehAdmin }: { painel: Painel; ehAdmin: boolean }) {
     if (!plano) return;
     iniciar(async () => {
       const r = await contratarPlanoAction({ planoCodigo: plano, nome, documento, email: email || undefined, aceiteCondicoes: aceite });
-      if (!r.sucesso) return mostrar("danger", r.erro ?? "Não foi possível contratar.");
-      mostrar(r.integracao === "OK" ? "success" : "warning", r.integracao === "OK" ? "Assinatura criada. Pague a primeira mensalidade para ativá-la." : "Assinatura registrada. A cobrança ainda será gerada.");
-      router.refresh();
+      if (!r.sucesso || !r.checkoutUrl) return mostrar("danger", r.erro ?? "Não foi possível iniciar a contratação.");
+      // Vai para o Checkout HOSPEDADO do Asaas: o cartão é digitado lá, nunca aqui.
+      if (!r.checkoutUrl.startsWith("https://")) return mostrar("danger", "Link de pagamento inválido.");
+      window.location.assign(r.checkoutUrl);
     });
   }
 
@@ -363,8 +397,9 @@ function Contratar({ painel, ehAdmin }: { painel: Painel; ehAdmin: boolean }) {
             <span>Li e aceito as condições contratuais (abaixo, em “Condições contratuais”).</span>
           </label>
           <Button disabled={!aceite || pendente || nome.trim().length < 2 || documento.replace(/\D/g, "").length < 11} carregando={pendente} onClick={enviar}>
-            Contratar
+            Ir para o pagamento seguro (Asaas)
           </Button>
+          <p className="text-xs text-slate-500">Você será levado ao ambiente de pagamento do Asaas, onde digita os dados do cartão. Nós não vemos nem guardamos o número do cartão.</p>
         </div>
       )}
     </Card>

@@ -32,9 +32,19 @@ dados de licenciamento. O único ponto de contato é a **porta de entrada** (`ve
 Os códigos internos (`ANUAL`/`MENSAL`) foram mantidos de propósito: renomeá-los exigiria migration (os `CHECK` do banco os fixam). Os nomes comerciais
 ficam em `lib/licenca/contrato.ts` (`ROTULO_PLANO`); `planos.nome` no banco não é usado na interface. **Não houve migration nesta etapa.**
 
-- O Checkout hospedado **não** é usado: pela documentação ele só aceita `endDate` (não há `maxPayments`) e o Plano A exige exatamente 12 cobranças. O limite do Plano A
-  também é imposto **no banco** (trigger recusa a 13ª parcela) e na conciliação (se o Asaas listar mais de 12, a assinatura remota é cancelada).
-- Cobrança: o cliente escolhe a forma (PIX/boleto/cartão) na fatura do Asaas (`billingType: UNDEFINED`); o link da fatura aparece na tela.
+- **Contratação pelo Asaas Checkout hospedado** (cartão de crédito, cobrança recorrente criada pelo Asaas): o cliente escolhe o plano na tela Assinatura, aceita as
+  condições e é levado ao Checkout do Asaas, onde digita o cartão. **Nenhum dado de cartão passa pelo nosso servidor nem é guardado.** Fluxo completo, eventos e limitações
+  em [`SANDBOX_ASAAS.md`](SANDBOX_ASAAS.md) (seção "Checkout hospedado"). Resumo do que foi implementado:
+  - `POST /v3/checkouts` com `billingTypes: [CREDIT_CARD]`, `chargeTypes: [RECURRENT]`, `subscription: { cycle: MONTHLY, nextDueDate: <âncora> }`;
+    **Plano A** acrescenta `endDate` = vencimento da 12ª mensalidade; **Plano B** não tem `endDate` (nenhum encerramento automático).
+  - O Checkout **não tem `maxPayments`**: o limite de 12 do Plano A também é imposto **no banco** (trigger recusa a 13ª parcela) e na conciliação (se o Asaas listar mais de 12,
+    a assinatura remota é cancelada). **A regra do `endDate` não está validada até ser comprovada no Sandbox.**
+  - A **intenção** de contratar fica em `licenca_checkouts` (plano, valor e âncora decididos no servidor). **Contrato e cobranças só nascem quando o Asaas cria a assinatura**
+    (`SUBSCRIPTION_CREATED` ou o 1º evento de cobrança), ligada ao checkout pelo `externalReference` ou pelo `checkoutSession` da assinatura. Checkout cancelado, expirado ou
+    abandonado **não deixa contrato, parcela nem dívida**. Criar o checkout, voltar pela `successUrl` e `CHECKOUT_PAID` **não são pagamento**: só os eventos de **cobrança**
+    (`CONFIRMED`/`RECEIVED`, valor conferido) ou a conciliação quitam parcela e liberam acesso.
+  - Uma tentativa por organização (índice parcial no banco + trava); cliques repetidos devolvem o mesmo link; timeout deixa o resultado **INCERTO** e bloqueia nova tentativa até a expiração.
+- A criação direta de assinatura (`integrarContrato`, `billingType: UNDEFINED`) **continua no código** (renovação do Plano A e retomada) mas **não é mais usada na contratação pela tela**.
 - **Preços**: não existem no projeto nem na documentação comercial. `planos.valor_centavos = NULL` ⇒ plano **indisponível** para contratação
   ("valor a definir"). Quem define é o administrador da plataforma, com justificativa e auditoria. Contratos já feitos guardam **snapshot** do valor.
 - **Taxa de implantação/adesão**: existe apenas o campo `planos.adesao_centavos` (separado da mensalidade, nunca somado). **Não há cobrança de adesão nesta versão.**
@@ -96,10 +106,10 @@ A tolerância é uma constante comercial (`DIAS_TOLERANCIA = 7` em `lib/licenca/
 conta como dívida); o contrato de 12 meses, a assinatura interna e a recorrência no Asaas **seguem vigentes e nada é apagado ou cancelado** (testado: nenhuma
 chamada de cancelamento ao Asaas). Aplica-se a tolerância de 7 dias e o cliente é orientado a atualizar o cartão ou pagar a fatura.
 
-- **Atualização do cartão:** o sistema **não coleta, não trafega e não guarda** número, CVV nem validade. O cliente regulariza pelo **link da fatura do Asaas**
-  (o Asaas é quem recebe a forma de pagamento). A documentação do Asaas descreve um endpoint de troca de cartão da assinatura (o método/URL diverge entre as páginas:
-  `PUT /v3/subscriptions/{id}/creditCard` × `POST /v3/subscriptions/{id}/updateCreditCard`), mas ele recebe o cartão pelo **nosso servidor**; só tokenizado
-  (`creditCardToken`), dependente de habilitação da conta em produção. **Não foi implementado** — decisão pendente (ver pendências).
+- **Atualização do cartão:** o sistema **não coleta, não trafega e não guarda** número, CVV nem validade. A documentação do Asaas descreve a troca de cartão da assinatura
+  (a referência atual diz `POST /v3/subscriptions/{id}/updateCreditCard`; guias antigos citam `PUT …/creditCard`), mas ela recebe o cartão (ou um `creditCardToken`) **pelo nosso servidor**,
+  e a documentação **não menciona link/Checkout hospedado para trocar o cartão de uma assinatura existente**. **Não foi implementado** — decisão pendente (ver `SANDBOX_ASAAS.md`).
+  Enquanto isso, o cliente regulariza pelo link da fatura da cobrança pendente.
 - O Asaas **não informa o motivo detalhado** da recusa no webhook (a documentação não traz esse campo): o aviso à plataforma diz "cobrança automática recusada".
   A documentação também **não descreve** novas tentativas automáticas nem cancelamento automático da assinatura após recusa — validar no sandbox.
 
@@ -164,7 +174,8 @@ estiver pendente. Exige **quantidade de dias** e **justificativa** (≥ 10 carac
   O retorno do navegador **nunca** libera acesso. Evento com erro fica em `ERRO` e pode ser reprocessado pela plataforma.
 - Eventos que devem estar habilitados no webhook: `PAYMENT_CREATED`, `PAYMENT_UPDATED`, `PAYMENT_CONFIRMED`, `PAYMENT_RECEIVED`,
   `PAYMENT_OVERDUE`, `PAYMENT_REFUNDED`, `PAYMENT_CHARGEBACK_REQUESTED`, `PAYMENT_CREDIT_CARD_CAPTURE_REFUSED`, `PAYMENT_DELETED`,
-  `PAYMENT_RESTORED`, `PAYMENT_RECEIVED_IN_CASH_UNDONE`, `SUBSCRIPTION_DELETED`, `SUBSCRIPTION_INACTIVATED` (`apiVersion` 3; recomendado `sendType: SEQUENTIALLY`).
+  `PAYMENT_RESTORED`, `PAYMENT_RECEIVED_IN_CASH_UNDONE`, `SUBSCRIPTION_CREATED`, `SUBSCRIPTION_DELETED`, `SUBSCRIPTION_INACTIVATED`,
+  `CHECKOUT_CREATED`, `CHECKOUT_PAID`, `CHECKOUT_CANCELED`, `CHECKOUT_EXPIRED` (`apiVersion` 3; recomendado `sendType: SEQUENTIALLY`).
 - **Endurecimento do endpoint:** o token é verificado **antes** de ler o corpo; o corpo é lido em fluxo com teto de 1 MB (por `Content-Length` e durante a leitura) e acima disso é recusado sem processar.
 - **Recontratação:** cobrança **vencida e não paga** de assinatura anterior (inclusive cancelada/encerrada) impede nova contratação (`DEBITO_PENDENTE`); cancelar não apaga a dívida. Na recontratação, como em toda contratação, a 1ª parcela vence no dia da contratação (não há vencimento escolhido pelo cliente).
 - Notificações no Asaas são "pelo menos uma vez": o sistema também **concilia** (botão "Já paguei", antes de suspender e pela plataforma).
@@ -197,7 +208,7 @@ estiver pendente. Exige **quantidade de dias** e **justificativa** (≥ 10 carac
 1. Definir e aprovar **preços** dos dois planos (e se haverá taxa de adesão e como será cobrada).
 2. Revisar o **texto das condições contratuais** (`components/assinatura/formatacao.ts`; hoje é texto-base) e as regras de **cancelamento antecipado do anual** e de **multa/saldo** (nada é calculado automaticamente).
 3. Validar comercialmente a **tolerância de 7 dias** (já implementada para os dois planos) e a **carência de 10 dias após o fim do contrato do Plano A**.
-   Decidir se o cliente poderá **trocar o cartão dentro do sistema** (hoje só pelo link da fatura do Asaas) e validar no **sandbox** o comportamento de cartão recusado (tentativas, status, notificações do Asaas).
+   Decidir como o cliente **trocará o cartão** (hoje só pelo link da fatura do Asaas; a troca pela API exigiria o cartão passar pelo servidor) e validar no **sandbox** o comportamento de cartão recusado (tentativas, status, notificações do Asaas).
 4. Configurar `ASAAS_*`, `PLATAFORMA_ADMIN_EMAILS` e o webhook; testar tudo no **sandbox** (confirmar pagamento, forçar vencimento — ações de sandbox do Asaas).
 5. Backup lógico de produção antes do deploy (a migration é aditiva e só cria tabelas novas e os 2 planos sem preço).
 6. Publicar **com `LICENCIAMENTO_ATIVO` desligado**; contratar o cliente real; só então ligar o bloqueio. **Reversão:** remover/trocar `LICENCIAMENTO_ATIVO` e reiniciar — o acesso volta imediatamente, sem perda de dados.

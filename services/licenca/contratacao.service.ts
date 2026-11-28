@@ -38,35 +38,52 @@ export interface ResultadoContratacao {
   erroIntegracao?: string;
 }
 
-export async function contratarPlano(e: EntradaContratacao): Promise<ResultadoContratacao> {
-  const agora = e.agora ?? new Date();
-  const hoje = hojeLocal(agora);
+/** Valida os dados do contratante (servidor; nunca confia no navegador). Devolve o documento só com dígitos. */
+export function validarDadosContratacao(e: Pick<EntradaContratacao, "nome" | "documento" | "email">): string {
   const documento = somenteDigitos(e.documento);
   if (e.nome.trim().length < 2) throw new LicencaErro("Informe o nome ou a razão social.", "NOME_INVALIDO");
   if (!documentoValido(documento)) throw new LicencaErro("CPF ou CNPJ inválido.", "DOCUMENTO_INVALIDO");
   if (e.email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e.email)) throw new LicencaErro("E-mail inválido.", "EMAIL_INVALIDO");
+  return documento;
+}
+
+/** Plano contratável: ativo e com preço definido NO SERVIDOR (o preço nunca vem do navegador). */
+export async function planoContratavel(codigo: string) {
+  const plano = await prisma.plano.findUnique({ where: { codigo } });
+  if (!plano || !plano.ativo) throw new LicencaErro("Plano indisponível.", "PLANO_INDISPONIVEL");
+  if (plano.valor_centavos === null) throw new LicencaErro("O valor deste plano ainda não foi definido. Fale com o suporte.", "PRECO_NAO_DEFINIDO");
+  return { plano, valor: plano.valor_centavos };
+}
+
+/** Sob a trava de contratação: sem assinatura vigente e sem dívida vencida de assinatura anterior. Devolve a organização. */
+export async function verificarPodeContratar(tx: Prisma.TransactionClient, organizacaoId: string, hoje: string) {
+  const org = await tx.organizacao.findUnique({ where: { id: organizacaoId } });
+  if (!org) throw new LicencaErro("Organização não encontrada.", "ORGANIZACAO_INEXISTENTE");
+  const vigente = await tx.assinatura.findFirst({ where: { organizacao_id: org.id, estado: { notIn: ["CANCELADA", "ENCERRADA"] } } });
+  if (vigente) throw new LicencaErro("Já existe uma assinatura vigente. Use a renovação, se for o caso.", "JA_ASSINANTE");
+  // Dívida em aberto de assinatura anterior (inclusive cancelada/encerrada) não se apaga contratando de novo:
+  // cobranças vencidas e não pagas precisam ser quitadas (ou tratadas pela plataforma) antes de uma nova contratação.
+  const divida = await tx.cobranca.count({
+    where: { assinatura: { organizacao_id: org.id }, status: { in: ["PENDENTE", "RECUSADA", "ESTORNADA"] }, vencimento: { lt: paraDate(hoje) } },
+  });
+  if (divida > 0) throw new LicencaErro("Há cobrança vencida de uma assinatura anterior. Regularize-a antes de contratar novamente ou fale com o suporte.", "DEBITO_PENDENTE");
+  return org;
+}
+
+export async function contratarPlano(e: EntradaContratacao): Promise<ResultadoContratacao> {
+  const agora = e.agora ?? new Date();
+  const hoje = hojeLocal(agora);
+  const documento = validarDadosContratacao(e);
 
   // ÂNCORA = o dia civil (America/Sao_Paulo) em que o contrato é celebrado. A 1ª parcela vence NESSE dia e todas as demais
   // são calculadas a partir dele. Não existe vencimento escolhido pelo cliente nem "hoje + N dias".
   const primeiro = hoje;
 
-  const plano = await prisma.plano.findUnique({ where: { codigo: e.planoCodigo } });
-  if (!plano || !plano.ativo) throw new LicencaErro("Plano indisponível.", "PLANO_INDISPONIVEL");
-  if (plano.valor_centavos === null) throw new LicencaErro("O valor deste plano ainda não foi definido. Fale com o suporte.", "PRECO_NAO_DEFINIDO");
-  const valor = plano.valor_centavos;
+  const { plano, valor } = await planoContratavel(e.planoCodigo);
 
   const criado = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(90210002)`;
-    const org = await tx.organizacao.findUnique({ where: { id: e.organizacaoId } });
-    if (!org) throw new LicencaErro("Organização não encontrada.", "ORGANIZACAO_INEXISTENTE");
-    const vigente = await tx.assinatura.findFirst({ where: { organizacao_id: org.id, estado: { notIn: ["CANCELADA", "ENCERRADA"] } } });
-    if (vigente) throw new LicencaErro("Já existe uma assinatura vigente. Use a renovação, se for o caso.", "JA_ASSINANTE");
-    // Dívida em aberto de assinatura anterior (inclusive cancelada/encerrada) não se apaga contratando de novo:
-    // cobranças vencidas e não pagas precisam ser quitadas (ou tratadas pela plataforma) antes de uma nova contratação.
-    const divida = await tx.cobranca.count({
-      where: { assinatura: { organizacao_id: org.id }, status: { in: ["PENDENTE", "RECUSADA", "ESTORNADA"] }, vencimento: { lt: paraDate(hoje) } },
-    });
-    if (divida > 0) throw new LicencaErro("Há cobrança vencida de uma assinatura anterior. Regularize-a antes de contratar novamente ou fale com o suporte.", "DEBITO_PENDENTE");
+    const org = await verificarPodeContratar(tx, e.organizacaoId, hoje);
 
     await tx.organizacao.update({ where: { id: org.id }, data: { nome: e.nome.trim(), documento, email_cobranca: e.email?.trim() || null } });
     const assinatura = await tx.assinatura.create({ data: { organizacao_id: org.id, plano_id: plano.id, estado: "AGUARDANDO_PAGAMENTO" } });
@@ -88,9 +105,9 @@ export async function contratarPlano(e: EntradaContratacao): Promise<ResultadoCo
   return { ...criado, ...integ };
 }
 
-async function criarContratoComCobrancas(
+export async function criarContratoComCobrancas(
   tx: Prisma.TransactionClient,
-  p: { assinaturaId: string; ciclo: number; plano: { codigo: string }; valor: number; inicio: string; agora: Date; usuarioId: string | null; ip: string | null }
+  p: { assinaturaId: string; ciclo: number; plano: { codigo: string }; valor: number; inicio: string; agora: Date; usuarioId: string | null; ip: string | null; subscriptionId?: string | null }
 ) {
   const anual = p.plano.codigo === "ANUAL";
   const contrato = await tx.contrato.create({
@@ -105,6 +122,7 @@ async function criarContratoComCobrancas(
       aceite_em: p.agora,
       aceite_usuario_id: p.usuarioId,
       aceite_ip: p.ip?.slice(0, 64) ?? null,
+      asaas_subscription_id: p.subscriptionId ?? null,
     },
   });
   const cronograma = gerarCronograma(p.inicio, anual ? MESES_CONTRATO_ANUAL : 1);

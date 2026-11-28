@@ -5,7 +5,8 @@ import { ehAdminPlataforma } from "@/lib/licenca/config";
 import { prisma } from "@/services/prisma/client";
 import { obterPainel, type PainelAssinatura } from "@/services/licenca/painel.service";
 import { organizacaoAtualOuCriar, organizacaoDaInstalacao } from "@/services/licenca/avaliacao.service";
-import { contratarPlano, integrarContrato, LicencaErro, renovarContrato, solicitarCancelamento } from "@/services/licenca/contratacao.service";
+import { integrarContrato, LicencaErro, renovarContrato, solicitarCancelamento } from "@/services/licenca/contratacao.service";
+import { cancelarCheckoutDoCliente, iniciarCheckout } from "@/services/licenca/checkout.service";
 import { conciliarAssinatura } from "@/services/licenca/conciliacao.service";
 import { criarAsaasApi } from "@/services/licenca/asaas.client";
 
@@ -44,14 +45,19 @@ export interface EntradaContratarAction {
   aceiteCondicoes: boolean;
 }
 
-export async function contratarPlanoAction(entrada: EntradaContratarAction): Promise<ResultadoLicenca & { integracao?: "OK" | "PENDENTE"; erroIntegracao?: string }> {
+/**
+ * Inicia a contratação pelo Asaas Checkout hospedado e devolve o link para onde o navegador deve ir. NÃO cria contrato nem
+ * libera nada: o contrato nasce quando o Asaas cria a assinatura, e o acesso só muda por confirmação de cobrança.
+ * Plano, valor e identificadores são decididos aqui, no servidor; o navegador só escolhe o código do plano.
+ */
+export async function contratarPlanoAction(entrada: EntradaContratarAction): Promise<ResultadoLicenca & { checkoutUrl?: string; reaproveitado?: boolean }> {
   const acesso = await verificarAcesso("admin", { licenca: "isento" });
   if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
   if (!entrada || (entrada.planoCodigo !== "ANUAL" && entrada.planoCodigo !== "MENSAL")) return { sucesso: false, erro: "Escolha um plano." };
   if (entrada.aceiteCondicoes !== true) return { sucesso: false, erro: "É preciso aceitar as condições contratuais para contratar." };
   try {
     const org = await organizacaoAtualOuCriar();
-    const r = await contratarPlano({
+    const r = await iniciarCheckout({
       organizacaoId: org.id,
       planoCodigo: entrada.planoCodigo,
       nome: String(entrada.nome ?? ""),
@@ -60,9 +66,22 @@ export async function contratarPlanoAction(entrada: EntradaContratarAction): Pro
       usuarioId: acesso.sessao.usuario.id,
       ip: await obterIp(),
     });
-    return { sucesso: true, integracao: r.integracao, erroIntegracao: r.erroIntegracao };
+    return { sucesso: true, checkoutUrl: r.link, reaproveitado: r.reaproveitado };
   } catch (e) {
     return { sucesso: false, erro: erroSeguro(e, "contratar") };
+  }
+}
+
+export async function cancelarCheckoutAction(): Promise<ResultadoLicenca> {
+  const acesso = await verificarAcesso("admin", { licenca: "isento" });
+  if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
+  try {
+    const org = await organizacaoDaInstalacao();
+    if (!org) return { sucesso: false, erro: "Organização não encontrada." };
+    await cancelarCheckoutDoCliente({ organizacaoId: org.id });
+    return { sucesso: true };
+  } catch (e) {
+    return { sucesso: false, erro: erroSeguro(e, "cancelar checkout") };
   }
 }
 

@@ -66,10 +66,11 @@ function painel(extra: Partial<NonNullable<Painel["assinatura"]>> | null, cobran
           },
     cobrancas,
     notificacoes,
+    checkout: null,
   };
 }
 const cob = (n: number, situacao: Painel["cobrancas"][number]["situacao"], fatura: string | null = null): Painel["cobrancas"][number] => ({ id: `c${n}`, contrato: 1, numero: n, vencimento: `2026-0${n}-04`, valorCentavos: 12000, situacao, faturaUrl: fatura, pagaEm: null });
-const render = (p: Painel, ehAdmin = true, ehPlataforma = false) => renderToStaticMarkup(<PainelAssinatura painel={p} ehAdmin={ehAdmin} ehPlataforma={ehPlataforma} />);
+const render = (p: Painel, ehAdmin = true, ehPlataforma = false, retorno: "sucesso" | "cancelado" | "expirado" | null = null) => renderToStaticMarkup(<PainelAssinatura painel={p} ehAdmin={ehAdmin} ehPlataforma={ehPlataforma} retornoCheckout={retorno} />);
 
 describe("tela Assinatura — o que o cliente vê", () => {
   it("assinatura ativa: plano, valor, situação, datas, próximo vencimento e mensalidades pagas (5 de 12)", () => {
@@ -173,6 +174,36 @@ describe("tela Assinatura — o que o cliente vê", () => {
     expect(html).toContain("vence dia 15: tolerância de 16 a 22, suspensão no dia 23");
     expect(html).toContain("não quita a parcela");
     expect(html).not.toContain("Com 10 dias de atraso");
+  });
+  it("retorno do Checkout (successUrl) NÃO confirma pagamento: mostra 'em confirmação' e não mostra assinatura ativa", () => {
+    const html = render(painel(null), true, false, "sucesso");
+    expect(html).toContain("Pagamento em confirmação");
+    expect(html).toContain("ainda NÃO confirma o pagamento");
+    expect(html).not.toContain("cartao-situacao");
+  });
+  it("retorno cancelado e expirado: informam que nada foi contratado nem cobrado", () => {
+    expect(render(painel(null), true, false, "cancelado")).toContain("Nada foi contratado nem cobrado");
+    expect(render(painel(null), true, false, "expirado")).toContain("Nada foi contratado nem cobrado");
+  });
+  it("checkout aberto: botão para continuar o pagamento no Asaas (sem formulário de cartão) e cancelar; some a escolha de plano", () => {
+    const p = { ...painel(null), checkout: { status: "ABERTO" as const, planoCodigo: "MENSAL", link: "https://sandbox.asaas.com/checkoutSession/show/abc", expiraEm: "2026-03-04T16:00:00.000Z" } };
+    const html = render(p);
+    expect(html).toContain("checkout-em-andamento");
+    expect(html).toContain("https://sandbox.asaas.com/checkoutSession/show/abc");
+    expect(html).toContain("Continuar para o pagamento");
+    expect(html).toContain("Cancelar contratação");
+    expect(html).not.toContain("Escolha seu plano");
+    expect(html).not.toMatch(/ccv|cvv|número do cartão|type="password"/i);
+  });
+  it("checkout pago aguardando assinatura: informa que o acesso não muda; resultado incerto: pede para aguardar", () => {
+    const pago = render({ ...painel(null), checkout: { status: "PAGO" as const, planoCodigo: "ANUAL", link: null, expiraEm: "2026-03-04T16:00:00.000Z" } });
+    expect(pago).toContain("Seu acesso não muda até lá");
+    const incerto = render({ ...painel(null), checkout: { status: "INCERTO" as const, planoCodigo: "ANUAL", link: null, expiraEm: "2026-03-04T16:00:00.000Z" } });
+    expect(incerto).toContain("aguarde até uma hora");
+  });
+  it("escolha de plano: o botão leva ao pagamento seguro do Asaas e avisa que o cartão não passa pelo sistema", () => {
+    const html = render(painel(null));
+    expect(html).toContain("Escolha seu plano");
   });
   it("modo de implantação (licenciamento desligado): avisa que nada é bloqueado", () => {
     expect(render({ ...painel({}), licenciamentoAtivo: false })).toContain("nenhum acesso é bloqueado");

@@ -40,9 +40,65 @@ Verificado localmente (sem revelar valores): nenhuma das 5 variáveis está defi
 | Atualização de cartão | `PUT /v3/subscriptions/{id}/creditCard` (guias) **ou** `POST …/updateCreditCard` (referência) — **páginas divergem**; recebe cartão completo (+ `creditCardHolderInfo`, `remoteIp` do pagador) **ou** `creditCardToken`; não cobra na hora; atualiza cobranças pendentes; **link hospedado: a documentação não diz** | **não implementado** (o cartão passaria pelo nosso servidor) | **DECISÃO + [VALIDAR]** (seção 5) |
 | Conciliação | `GET` das cobranças + status (`CONFIRMED`/`RECEIVED`/`RECEIVED_IN_CASH` = pago) | `conciliarAssinatura`, `aplicarPagamento` (valor deve conferir) | ✔; **[VALIDAR]** com cobranças reais do Sandbox |
 
+## 2.1 Checkout hospedado (arquitetura adotada)
+
+Decisão do produto: a contratação usa o **Asaas Checkout hospedado** (cartão de crédito + assinatura recorrente criada pelo Asaas). O cartão é digitado na página do Asaas;
+**nada de cartão passa pelo nosso servidor nem é guardado.** Documentação lida em 2026-11-28: `docs/checkout-com-assinatura-recorrente`, `reference/criar-novo-checkout`,
+`docs/eventos-para-checkout`, `docs/eventos-para-assinaturas`, `docs/webhook-para-cobrancas`, `reference/cancelar-um-checkout`, `docs/faq-do-asaas-checkout`.
+
+### Fluxo completo
+
+1. **Cliente** (administrador da loja) escolhe o plano, informa nome/CPF-CNPJ/e-mail e aceita as condições → Server Action `contratarPlanoAction`.
+2. **Servidor** valida tudo (dados, plano ativo, **preço do banco**, sem assinatura vigente, sem dívida vencida de assinatura anterior), reserva a **intenção** em `licenca_checkouts`
+   (status `CRIANDO`; plano, valor e âncora = dia civil `America/Sao_Paulo`; aceite com usuário/IP/data) e só então chama `POST /v3/checkouts`:
+   `billingTypes:[CREDIT_CARD]`, `chargeTypes:[RECURRENT]`, `minutesToExpire:60`, `externalReference` = id da intenção, `callback` (sucesso/cancelamento/expiração em `APP_URL/assinatura?checkout=…`),
+   um item (nome ≤ 30, descrição ≤ 150, `quantity:1`, `value` = mensalidade), `customerData` (nome, CPF/CNPJ, e-mail) e `subscription:{cycle:MONTHLY, nextDueDate:<âncora>[, endDate]}`.
+   **Plano A:** `endDate` = vencimento da 12ª mensalidade. **Plano B:** sem `endDate`.
+3. A resposta traz `id` e `link`; o link só é aceito se for **HTTPS num domínio `*.asaas.com`**. A intenção vira `ABERTO` e o navegador é enviado ao Checkout. Cliques repetidos reaproveitam o mesmo link.
+4. O cliente paga no Asaas. O Asaas cria a assinatura e gera a 1ª cobrança (vence na âncora) e envia, por webhook: `CHECKOUT_PAID`, `SUBSCRIPTION_CREATED`, `PAYMENT_CREATED` e depois `PAYMENT_CONFIRMED`/`PAYMENT_RECEIVED` (ou `PAYMENT_CREDIT_CARD_CAPTURE_REFUSED`).
+5. **Ligação:** a assinatura é ligada à intenção pelo `externalReference` (se vier no evento) ou consultando `GET /v3/subscriptions/{id}` e comparando o campo `checkoutSession` com o id do checkout.
+   Valor e ciclo precisam bater com o contratado (senão, nenhum contrato é criado; fica auditado em `ASSINATURA_DIVERGENTE`). Ao ligar, **nascem o contrato (âncora, aceite, valor do servidor), as parcelas** (Plano A: 12;
+   Plano B: 1, com projeção a cada pagamento) e `asaas_subscription_id`; a intenção vira `CONCLUIDO`; roda uma conciliação para trazer links e vencimentos reais.
+6. **Pagamento:** só evento/conciliação de **cobrança** confirma (status do próprio pagamento + valor). `CHECKOUT_PAID`, a `successUrl`, o cadastro do cartão e a criação do checkout **nunca** liberam acesso.
+7. **Abandono:** `CHECKOUT_CANCELED`/`CHECKOUT_EXPIRED` encerram a intenção; sem evento, 30 min depois da expiração a intenção vira `ABANDONADO`. Em nenhum caso há contrato, parcela ou dívida. O cliente também pode cancelar (`POST /v3/checkouts/{id}/cancel`).
+8. **Falhas:** `4xx` do Asaas ⇒ `FALHA` (pode tentar de novo); timeout/rede/`5xx` ⇒ `INCERTO` (o checkout pode ter sido criado): **bloqueia nova tentativa até expirar**, e o evento `CHECKOUT_CREATED` (com o `externalReference`) recupera o id se ele chegar. Se o Asaas estiver fora do ar ao ligar uma assinatura, o evento fica em `ERRO` e é **retomado** automaticamente (ao abrir a tela Assinatura com contratação pendente) ou pelo botão Reprocessar da plataforma.
+
+### Eventos necessários no webhook
+`CHECKOUT_CREATED`, `CHECKOUT_PAID`, `CHECKOUT_CANCELED`, `CHECKOUT_EXPIRED`, `SUBSCRIPTION_CREATED` (e `SUBSCRIPTION_DELETED`/`INACTIVATED`), `PAYMENT_CREATED`, `PAYMENT_UPDATED`, `PAYMENT_CONFIRMED`, `PAYMENT_RECEIVED`, `PAYMENT_OVERDUE`,
+`PAYMENT_CREDIT_CARD_CAPTURE_REFUSED`, `PAYMENT_DELETED`, `PAYMENT_RESTORED`, `PAYMENT_REFUNDED`, `PAYMENT_CHARGEBACK_REQUESTED`, `PAYMENT_RECEIVED_IN_CASH_UNDONE` (demais eventos de cobrança, se habilitados, são aceitos e ignorados com 200).
+
+### Procedimento de validação no Sandbox (depois que existirem as credenciais)
+Pré-requisitos da seção 1 + `APP_URL` = URL pública do túnel (para o retorno do Checkout) + webhook cadastrado (seção 5). Banco **local descartável**.
+
+| # | Passo | Resultado esperado |
+|---|---|---|
+| C1 | Contratar o Plano B pela tela | redireciona a `sandbox.asaas.com`; **sem** contrato/parcela local ainda; tela mostra "contratação em andamento" |
+| C2 | Pagar com o cartão de teste de **aprovação** da documentação | eventos `CHECKOUT_PAID` → `SUBSCRIPTION_CREATED` → `PAYMENT_CONFIRMED`; contrato criado; parcela 1 `CONFIRMADA` |
+| C3 | Repetir com o Plano A e conferir **quantas cobranças o Asaas gera** (`GET /v3/subscriptions/{id}/payments`; "gerar carnê" antecipa as futuras) | **exatamente 12**, a última vencendo no `endDate` (28 fev/29 fev em bissexto). **Se vier 11, 13 ou outra conta, a regra do `endDate` NÃO está validada** |
+| C4 | Contratar nos dias 28, 29, 30 e 31 (ou ajustar o `nextDueDate` de teste) | datas do Asaas × calendário interno; divergência registrada em `VENCIMENTO_AJUSTADO_PELO_ASAAS` |
+| C5 | `nextDueDate` = hoje | cobrança gerada/cobrada no mesmo dia; sem erro de validação |
+| C6 | Cartão de **recusa** da documentação | `PAYMENT_CREDIT_CARD_CAPTURE_REFUSED` ⇒ parcela `RECUSADA`; contrato intacto; aviso ao cliente/plataforma; 7 dias de tolerância |
+| C7 | Fechar a aba do Checkout sem pagar; esperar a expiração (60 min) | `CHECKOUT_EXPIRED` (ou `ABANDONADO` local); nenhum contrato/dívida |
+| C8 | Cancelar a contratação pela tela | `POST /checkouts/{id}/cancel` ok; `CHECKOUT_CANCELED` |
+| C9 | Reenviar eventos pelo painel de logs do Asaas | 200, sem efeito duplicado |
+| C10 | Derrubar o túnel durante um pagamento, depois religar e rodar "Conciliar" | contrato ligado por `checkoutSession` e pagamento recuperado |
+| C11 | Validar **`customerData`**: confirmar se cria um cliente novo a cada checkout/duplica CPF | ver limitação 2 |
+| C12 | Validar se `imageBase64` é mesmo exigido no item | ver limitação 3 |
+
+### Limitações conhecidas (documentação ambígua ou lacunas — não tratadas como fato)
+1. **`maxPayments` não existe no Checkout**; `endDate` é "data limite para vencimento das cobranças" (inclusivo ou não: não documentado). **A contagem de 12 do Plano A não está comprovada** (C3). As proteções internas (trigger no banco, conciliação que cancela o excedente) existem, mas cancelar o excedente significa que o Asaas já cobrou/gerou uma 13ª — por isso o teste C3 é essencial antes de qualquer produção.
+2. **Cliente existente:** o texto da documentação fala em `customer` no Checkout, mas o **schema oficial não declara `customer`**. Enviamos só `customerData` (documentado). Pode criar/duplicar clientes no Asaas (a doc não diz se `customerData` cria cadastro nem o que ocorre com CPF repetido). **[VALIDAR]**
+3. **`imageBase64`** consta como obrigatório no schema do item, mas o exemplo oficial o omite; não enviamos (não inventamos imagem). Se o Sandbox responder 400 por esse campo, será preciso decidir a imagem.
+4. **Não existe endpoint documentado para consultar um Checkout**: o desfecho só chega por webhook. Se os webhooks falharem, a intenção só se resolve por reprocessamento de eventos ou pela expiração local; a tela "Já paguei" não consegue consultar o Checkout.
+5. `CHECKOUT_PAID` **não traz o id da assinatura nem da cobrança**; a ligação depende do `externalReference` no evento de assinatura ou do `checkoutSession` consultável via API (campo documentado na assinatura; a página de "recuperar assinatura" não foi lida) **[VALIDAR]**. O payload de `CHECKOUT_PAID/CANCELED/EXPIRED` não está documentado (só o de `CHECKOUT_CREATED`).
+6. **Formato de data:** o schema diz `date` (`YYYY-MM-DD`); um exemplo do guia usa timestamp. Enviamos `YYYY-MM-DD` **[VALIDAR]**. O link tem dois formatos na documentação (`show?id=` e `show/{id}`); aceitamos qualquer link HTTPS `*.asaas.com`.
+7. A âncora é o **dia em que o checkout é criado**; o checkout vale até 60 min. Pagar depois da meia-noite mantém a âncora do dia da criação (o 1º vencimento fica no dia anterior à confirmação). Efeito prático: 1 dia de atraso aparente, dentro da tolerância de 7 dias.
+8. **Troca de cartão:** a referência oficial atual é `POST /v3/subscriptions/{id}/updateCreditCard` (guias antigos citam `PUT …/creditCard`); recebe cartão completo ou `creditCardToken` + `remoteIp` do pagador; **a documentação não oferece link hospedado**; tokenização é liberada no Sandbox e depende de habilitação em produção. **Nada foi implementado**, para não trafegar cartão pelo nosso servidor. Opções a decidir: (a) formulário seguro com tokenização do Asaas; (b) emitir novo Checkout de assinatura e cancelar a anterior (perde histórico no Asaas; exige validação); (c) manter só o link da fatura.
+9. O Sandbox pode não reproduzir exatamente a produção (a doc lista limitações; do Checkout, nada específico).
+
 ## 3. Pontos que bloqueiam a homologação (precisam de decisão sua)
 
-1. **Cobrança automática no cartão não está atendida pela implementação atual.** O código cria a assinatura com `billingType: UNDEFINED`.
+1. ~~Cobrança automática no cartão~~ **Resolvido na arquitetura** pelo Checkout hospedado (seção 2.1); falta **comprovar no Sandbox** (C1–C12). Histórico da dúvida: o código antigo criava a assinatura com `billingType: UNDEFINED`.
    A documentação lida **não afirma** que `UNDEFINED` deixe o cliente escolher a forma na fatura, **nem** que o cartão escolhido ali fique salvo para as próximas
    cobranças. Cartão automático exige, pela documentação, `billingType: CREDIT_CARD` + dados do cartão (ou `creditCardToken`) + `remoteIp` do pagador **na criação da assinatura**,
    e esses dados atravessam o nosso servidor (sem armazenar). As opções são:
