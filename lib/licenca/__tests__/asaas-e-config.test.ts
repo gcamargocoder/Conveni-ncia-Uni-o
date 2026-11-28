@@ -133,4 +133,30 @@ describe("cliente HTTP do Asaas (fetch simulado — nenhuma chamada real)", () =
     expect((await api.listarCobrancasDaAssinatura("sub_1")).map((p) => p.id)).toEqual(["p1", "p2"]);
     expect(f.mock.calls[1][0]).toContain("offset=100");
   });
+
+  describe("travas contra o ambiente errado e token do webhook", () => {
+    const env = (o: Record<string, string>) => o as unknown as NodeJS.ProcessEnv;
+    it("sandbox é o padrão e usa a URL de sandbox", () => {
+      expect(configAsaas(env({ ASAAS_API_KEY: "$aact_hmlg_abc" }))).toMatchObject({ configurado: true, ambiente: "sandbox", baseUrl: "https://api-sandbox.asaas.com/v3" });
+    });
+    it("chave de PRODUÇÃO em ambiente sandbox (e o inverso) é recusada: integração desligada, chave não exposta", () => {
+      const a = configAsaas(env({ ASAAS_API_KEY: "$aact_prod_abc" }));
+      expect(a).toMatchObject({ configurado: false, apiKey: null });
+      expect(a.recusada).toMatch(/produc/);
+      expect(JSON.stringify(a)).not.toContain("aact_prod_abc");
+      expect(configAsaas(env({ ASAAS_API_KEY: "$aact_hmlg_abc", ASAAS_AMBIENTE: "production" }))).toMatchObject({ configurado: false, apiKey: null });
+    });
+    it("execução sob testes nunca fala com produção, mesmo com ASAAS_AMBIENTE=production", () => {
+      expect(configAsaas(env({ ASAAS_API_KEY: "$aact_prod_abc", ASAAS_AMBIENTE: "production", VITEST: "true" }))).toMatchObject({ configurado: false });
+      expect(configAsaas(env({ ASAAS_API_KEY: "$aact_prod_abc", ASAAS_AMBIENTE: "production", NODE_ENV: "test" }))).toMatchObject({ configurado: false });
+      expect(configAsaas(env({ ASAAS_API_KEY: "$aact_prod_abc", ASAAS_AMBIENTE: "production" }))).toMatchObject({ configurado: true, baseUrl: "https://api.asaas.com/v3" });
+    });
+    it("token do webhook: 32 a 255 caracteres, sem espaços e diferente da chave da API", () => {
+      expect(tokenDoWebhook(env({ ASAAS_WEBHOOK_TOKEN: "a".repeat(31) }))).toBeNull();
+      expect(tokenDoWebhook(env({ ASAAS_WEBHOOK_TOKEN: "a".repeat(256) }))).toBeNull();
+      expect(tokenDoWebhook(env({ ASAAS_WEBHOOK_TOKEN: `${"a".repeat(20)} ${"b".repeat(20)}` }))).toBeNull();
+      expect(tokenDoWebhook(env({ ASAAS_WEBHOOK_TOKEN: "k".repeat(40), ASAAS_API_KEY: "k".repeat(40) }))).toBeNull();
+      expect(tokenDoWebhook(env({ ASAAS_WEBHOOK_TOKEN: "k".repeat(40), ASAAS_API_KEY: "$aact_hmlg_x" }))).toBe("k".repeat(40));
+    });
+  });
 });

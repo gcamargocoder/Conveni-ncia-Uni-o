@@ -22,17 +22,38 @@ export interface ConfigAsaas {
   ambiente: AmbienteAsaas;
   baseUrl: string;
   apiKey: string | null;
+  /** Motivo pelo qual uma chave presente foi RECUSADA por segurança (nunca contém a chave). */
+  recusada?: string | null;
 }
 
+/** Prefixos de chave publicados pela documentação do Asaas (docs.asaas.com/docs/autenticação-1). */
+const PREFIXO_CHAVE: Record<AmbienteAsaas, string> = { sandbox: "$aact_hmlg_", production: "$aact_prod_" };
+
+/**
+ * Travas contra chamar o ambiente errado por engano (a chave NUNCA vai para log):
+ *  - chave de sandbox com ASAAS_AMBIENTE=production (ou a de produção em sandbox) ⇒ integração DESLIGADA;
+ *  - execução sob testes (Vitest/NODE_ENV=test) com ASAAS_AMBIENTE=production ⇒ integração DESLIGADA.
+ * Chaves sem prefixo conhecido (fixtures de teste) não são julgadas pelo prefixo.
+ */
 export function configAsaas(env: NodeJS.ProcessEnv = process.env): ConfigAsaas {
   const ambiente: AmbienteAsaas = env.ASAAS_AMBIENTE === "production" ? "production" : "sandbox";
   const apiKey = env.ASAAS_API_KEY && env.ASAAS_API_KEY.trim().length > 0 ? env.ASAAS_API_KEY.trim() : null;
-  return { configurado: apiKey !== null, ambiente, baseUrl: URL_BASE_ASAAS[ambiente], apiKey };
+  let recusada: string | null = null;
+  if (apiKey) {
+    const outro: AmbienteAsaas = ambiente === "production" ? "sandbox" : "production";
+    if (apiKey.startsWith(PREFIXO_CHAVE[outro])) recusada = `a chave é de ${outro}, mas ASAAS_AMBIENTE=${ambiente}`;
+    else if (ambiente === "production" && (env.VITEST || env.NODE_ENV === "test")) recusada = "produção não pode ser usada em execução de testes";
+  }
+  const ok = apiKey !== null && recusada === null;
+  return { configurado: ok, ambiente, baseUrl: URL_BASE_ASAAS[ambiente], apiKey: ok ? apiKey : null, recusada };
 }
 
 export function tokenDoWebhook(env: NodeJS.ProcessEnv = process.env): string | null {
   const t = env.ASAAS_WEBHOOK_TOKEN?.trim();
-  return t && t.length >= 32 ? t : null;
+  if (!t || t.length < 32 || t.length > 255 || /\s/.test(t)) return null;
+  // O Asaas proíbe que o authToken seja a chave da API: um token igual à chave é recusado.
+  if (env.ASAAS_API_KEY && t === env.ASAAS_API_KEY.trim()) return null;
+  return t;
 }
 
 export function emailsAdminPlataforma(env: NodeJS.ProcessEnv = process.env): string[] {

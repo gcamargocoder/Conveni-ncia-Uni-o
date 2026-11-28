@@ -190,6 +190,8 @@ estiver pendente. Exige **quantidade de dias** e **justificativa** (≥ 10 carac
 3. Definir `APP_URL`/e-mail de cobrança no cliente (o e-mail de cobrança é opcional).
 4. Conferir se a conta Asaas está habilitada para as formas de pagamento desejadas (PIX/boleto/cartão).
 
+> **Sandbox:** roteiro de validação, auditoria da documentação do Asaas, variáveis e webhook local em [`SANDBOX_ASAAS.md`](SANDBOX_ASAAS.md). A integração **não está homologada**.
+
 ## Checklist antes de ativar em produção (nada disto foi feito)
 
 1. Definir e aprovar **preços** dos dois planos (e se haverá taxa de adesão e como será cobrada).
