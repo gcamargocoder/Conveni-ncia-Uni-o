@@ -6,6 +6,8 @@ import { usePathname } from "next/navigation";
 import { useSessao } from "@/components/auth/SessaoProvider";
 import { BotaoSair } from "@/components/auth/BotaoSair";
 import { IndicadorRevisao } from "@/components/vendas/IndicadorRevisao";
+import { SysgcLogo } from "@/components/suporte/SysgcLogo";
+import { SYSGC } from "@/lib/sysgc";
 import {
   ShoppingCart,
   Boxes,
@@ -22,6 +24,7 @@ import {
   DatabaseBackup,
   UserCog,
   ClipboardCheck,
+  LifeBuoy,
   WalletCards,
   Landmark,
   ChevronLeft,
@@ -81,6 +84,11 @@ const GRUPOS: GrupoMenu[] = [
       { href: "/vendas-revisao", titulo: "Vendas em revisão", icone: ClipboardCheck, cor: "text-rose-500", somenteAdmin: true },
       { href: "/usuarios", titulo: "Usuários", icone: UserCog, cor: "text-violet-500", somenteAdmin: true },
     ],
+  },
+  {
+    // Institucional: visível para todos os perfis (a página só tem os contatos da SYSGC).
+    rotulo: "Ajuda",
+    itens: [{ href: SYSGC.supportPath, titulo: "Suporte e contato", icone: LifeBuoy, cor: "text-sky-600" }],
   },
 ];
 
@@ -194,16 +202,21 @@ export function Sidebar({ colapsada, onToggleColapsar, abertaMobile, onFecharMob
           </div>
         )}
 
-        <a
-          href="https://gc-sys.vercel.app/"
-          target="_blank"
-          rel="noopener noreferrer"
-          title="Desenvolvido por GC-Sys"
-          className="flex items-center gap-2 h-14 px-4 border-t border-slate-100 shrink-0 text-slate-400 hover:text-slate-600 transition-colors"
+        <Link
+          href={SYSGC.supportPath}
+          onClick={onFecharMobile}
+          title={`Desenvolvido por ${SYSGC.name} — Suporte e contato`}
+          aria-label={`Desenvolvido por ${SYSGC.name} — Suporte e contato`}
+          className="group flex items-center gap-2.5 min-h-14 px-4 py-2 border-t border-slate-100 shrink-0 text-slate-400 hover:text-slate-700 hover:bg-slate-50 transition-colors"
         >
-          {!colapsada && <span className="text-xs shrink-0">Desenvolvido por</span>}
-          <img src="/logos/gc-sys-logo-horizontal.png" alt="GC-Sys" className="h-6 w-auto shrink-0" />
-        </a>
+          <SysgcLogo variant="compact" />
+          {!colapsada && (
+            <span className="flex flex-col leading-tight">
+              <span className="text-[10px]">Desenvolvido por</span>
+              <span className="text-sm font-semibold tracking-wide text-slate-600 group-hover:text-slate-900">{SYSGC.name}</span>
+            </span>
+          )}
+        </Link>
       </aside>
     </>
   );
