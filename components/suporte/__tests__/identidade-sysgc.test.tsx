@@ -112,6 +112,10 @@ describe("página Suporte e contato", () => {
     expect(html).toContain("www.sysgc.com.br");
   });
 
+  it("o e-mail só pode quebrar de linha antes do @ (nunca no meio do domínio)", () => {
+    expect(html).toContain("suporte.sysgc<wbr/>@gmail.com");
+  });
+
   it("links externos abrem em nova aba com rel seguro; tel: e mailto: não", () => {
     const link = (href: string) => html.match(new RegExp(`<a [^>]*href="${href.replace(/[+.]/g, "\\$&")}"[^>]*>`))![0];
     for (const h of ["https://wa.me/5517997399869", "https://www.sysgc.com.br"]) {

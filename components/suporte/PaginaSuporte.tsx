@@ -51,6 +51,19 @@ const CANAIS: Canal[] = [
   },
 ];
 
+/** Em cartões estreitos o e-mail quebra ANTES do "@" (suporte.sysgc / @gmail.com), nunca no meio do domínio. */
+function comQuebraNoArroba(valor: string) {
+  const i = valor.indexOf("@");
+  if (i < 0) return valor;
+  return (
+    <>
+      {valor.slice(0, i)}
+      <wbr />
+      {valor.slice(i)}
+    </>
+  );
+}
+
 /** Suporte e contato — institucional, igual para todos os perfis (nenhum dado do negócio). */
 export function PaginaSuporte() {
   return (
@@ -86,7 +99,7 @@ export function PaginaSuporte() {
                 </span>
                 <span className="min-w-0">
                   <span className="block text-xs font-medium uppercase tracking-wide text-slate-400">{c.titulo}</span>
-                  <span className="block break-words text-sm font-semibold text-slate-900">{c.valor}</span>
+                  <span className="block break-words text-sm font-semibold text-slate-900">{comQuebraNoArroba(c.valor)}</span>
                 </span>
               </a>
             </li>
