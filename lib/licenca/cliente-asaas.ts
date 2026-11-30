@@ -2,13 +2,16 @@
  * REAPROVEITAMENTO DE CLIENTE NO ASAAS (funções PURAS, sem rede). Comprovado no Sandbox: o Checkout com `customerData` cria um cliente
  * NOVO a cada vez, mesmo com o CPF/CNPJ repetido; o campo `customer` reaproveita o cadastro, desde que ele tenha telefone e endereço.
  *
- * Regra: nunca duplicar em silêncio e nunca "adivinhar". Um cadastro existente só é reaproveitado quando
- *   - o documento (só dígitos) é exatamente o do contratante;
- *   - não está removido;
- *   - o nome confere com o do aceite (identidade confirmada) — documento igual com nome diferente NÃO é a mesma pessoa para nós;
- *   - tem os dados obrigatórios completos (telefone, endereço, número, CEP, bairro).
- * Se existe cadastro e ele não puder ser reaproveitado com segurança, a decisão é BLOQUEAR (mensagem clara; o sistema não corrige,
- * não completa e não apaga cadastros do Asaas). Sem nenhum cadastro, CRIAR (o Checkout cria pelo `customerData`).
+ * ISOLAMENTO ENTRE ORGANIZAÇÕES: o documento sozinho NUNCA autoriza usar um cadastro do Asaas (a conta do Asaas é uma só e atende várias
+ * organizações; quem soubesse documento e nome de outra poderia usar o cadastro dela e ver seus dados pré-preenchidos no Checkout).
+ * Só se reaproveita um cadastro que o NOSSO banco já ligou a ESTA organização (assinatura, Checkout ou histórico de assinaturas).
+ *   - ligado a esta organização, único, não compartilhado com outra, documento/nome conferem e dados completos ⇒ REUTILIZAR;
+ *   - ligado a esta organização mas que não serve (incompleto, nome/documento diferente) ou ambíguo (mais de um) ⇒ BLOQUEAR;
+ *   - ligado (também) a OUTRA organização ⇒ BLOQUEAR (cadastro compartilhado);
+ *   - nenhum vínculo nosso e existe cadastro com o documento no Asaas (um ou vários) ⇒ BLOQUEAR (vínculo não comprovado);
+ *   - nenhum vínculo e nenhum cadastro com o documento ⇒ CRIAR (o Checkout cria pelo `customerData`).
+ * Bloquear significa: o Checkout não é criado, a mensagem ao usuário é genérica (não revela nada de outra organização) e o caso vai
+ * para análise manual. O sistema não cria, completa, corrige nem apaga cadastros do Asaas para resolver isso.
  */
 
 export interface CadastroAsaas {
@@ -25,7 +28,8 @@ export interface CadastroAsaas {
 }
 
 export type DecisaoCliente =
-  | { tipo: "REUTILIZAR"; clienteId: string; origem: "VINCULADO" | "POR_DOCUMENTO" }
+  /** Só existe UMA origem de reaproveitamento automático: cadastro já ligado a ESTA organização no nosso banco. */
+  | { tipo: "REUTILIZAR"; clienteId: string; origem: "VINCULADO" }
   | { tipo: "CRIAR" }
   | { tipo: "BLOQUEAR"; motivo: string; mensagem: string };
 
@@ -53,7 +57,7 @@ export function camposFaltantes(c: CadastroAsaas): string[] {
 }
 
 const MSG_BLOQUEIO =
-  "Já existe um cadastro seu no Asaas que não pode ser reaproveitado com segurança. Para não criar um cadastro em duplicidade, a contratação foi interrompida: fale com o suporte.";
+  "Não foi possível confirmar com segurança o seu cadastro de cobrança no Asaas. Para proteger os seus dados e não criar um cadastro em duplicidade, a contratação foi interrompida: fale com o suporte.";
 
 /** O cadastro serve para este contratante? (documento + não removido + nome + dados completos). `null` = serve. */
 export function motivoDeNaoServir(c: CadastroAsaas, contratante: { documento: string; nome: string }): string | null {
@@ -67,22 +71,26 @@ export function motivoDeNaoServir(c: CadastroAsaas, contratante: { documento: st
 
 export function decidirCliente(p: {
   contratante: { documento: string; nome: string };
-  /** Cadastro do Asaas já ligado a esta organização no nosso banco (consultado no Asaas), se houver. */
-  vinculado: CadastroAsaas | null;
-  /** Resultado da busca por documento no Asaas. */
+  /** Cadastros do Asaas que o NOSSO banco já ligou a esta organização (consultados no Asaas; os inexistentes/removidos já ficaram de fora). */
+  vinculados: CadastroAsaas[];
+  /** Resultado da busca por documento no Asaas (só consultada quando NÃO há vínculo nosso). */
   encontrados: CadastroAsaas[];
+  /** Ids (dentre os considerados) que o nosso banco também liga a OUTRA organização. */
+  idsDeOutraOrganizacao: ReadonlySet<string>;
 }): DecisaoCliente {
   const bloquear = (motivo: string): DecisaoCliente => ({ tipo: "BLOQUEAR", motivo, mensagem: MSG_BLOQUEIO });
 
-  if (p.vinculado && p.vinculado.deleted !== true) {
-    const motivo = motivoDeNaoServir(p.vinculado, p.contratante);
-    return motivo === null ? { tipo: "REUTILIZAR", clienteId: p.vinculado.id, origem: "VINCULADO" } : bloquear(`cadastro já ligado à organização: ${motivo}`);
+  const vinculados = p.vinculados.filter((c) => c.deleted !== true);
+  if (vinculados.length > 0) {
+    if (vinculados.some((c) => p.idsDeOutraOrganizacao.has(c.id))) return bloquear("cadastro ligado também a outra organização (compartilhado)");
+    if (vinculados.length > 1) return bloquear(`a organização tem ${vinculados.length} cadastros ligados no Asaas (ambíguo)`);
+    const motivo = motivoDeNaoServir(vinculados[0], p.contratante);
+    return motivo === null ? { tipo: "REUTILIZAR", clienteId: vinculados[0].id, origem: "VINCULADO" } : bloquear(`cadastro ligado à organização: ${motivo}`);
   }
 
   const vivos = p.encontrados.filter((c) => c.deleted !== true && soDigitos(c.cpfCnpj) === soDigitos(p.contratante.documento));
   if (vivos.length === 0) return { tipo: "CRIAR" };
-  if (vivos.length > 1) return bloquear(`há ${vivos.length} cadastros com este documento no Asaas (ambíguo)`);
-  const unico = vivos[0];
-  const motivo = motivoDeNaoServir(unico, p.contratante);
-  return motivo === null ? { tipo: "REUTILIZAR", clienteId: unico.id, origem: "POR_DOCUMENTO" } : bloquear(motivo);
+  if (vivos.some((c) => p.idsDeOutraOrganizacao.has(c.id))) return bloquear("cadastro com este documento ligado a outra organização");
+  if (vivos.length > 1) return bloquear(`há ${vivos.length} cadastros com este documento no Asaas e nenhum ligado a esta organização (ambíguo)`);
+  return bloquear("existe cadastro com este documento no Asaas, mas sem vínculo comprovado com esta organização");
 }

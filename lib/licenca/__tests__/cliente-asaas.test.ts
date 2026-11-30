@@ -23,7 +23,9 @@ const cad = (o: Partial<CadastroAsaas> = {}): CadastroAsaas => ({
   ...o,
 });
 
-describe("reaproveitamento de cliente do Asaas: decisão pura (nunca duplica em silêncio)", () => {
+const nenhuma: ReadonlySet<string> = new Set();
+
+describe("reaproveitamento de cliente do Asaas: decisão pura, com isolamento entre organizações", () => {
   it("nome é comparado sem acento, caixa e espaços repetidos", () => {
     expect(normalizarNome("  Conveniência   União LTDA ")).toBe("conveniencia uniao ltda");
     expect(normalizarNome(null)).toBe("");
@@ -35,48 +37,76 @@ describe("reaproveitamento de cliente do Asaas: decisão pura (nunca duplica em 
     expect(camposFaltantes(cad({ phone: null, address: null, addressNumber: null, postalCode: null, province: null }))).toEqual(["telefone", "endereço", "número", "CEP", "bairro"]);
   });
 
-  it("sem cadastro nenhum: CRIAR (o Checkout cria pelo customerData)", () => {
-    expect(decidirCliente({ contratante, vinculado: null, encontrados: [] })).toEqual({ tipo: "CRIAR" });
+  it("sem vínculo nosso e sem nenhum cadastro com o documento: CRIAR (o Checkout cria pelo customerData)", () => {
+    expect(decidirCliente({ contratante, vinculados: [], encontrados: [], idsDeOutraOrganizacao: nenhuma })).toEqual({ tipo: "CRIAR" });
+    // cadastro removido no Asaas não conta como existente
+    expect(decidirCliente({ contratante, vinculados: [], encontrados: [cad({ deleted: true })], idsDeOutraOrganizacao: nenhuma })).toEqual({ tipo: "CRIAR" });
+    // cadastro de OUTRO documento nem entra na decisão
+    expect(decidirCliente({ contratante, vinculados: [], encontrados: [cad({ cpfCnpj: "11144477735" })], idsDeOutraOrganizacao: nenhuma })).toEqual({ tipo: "CRIAR" });
   });
 
-  it("um único cadastro com o mesmo documento, nome e dados completos: REUTILIZAR (documento comparado só em dígitos)", () => {
-    expect(decidirCliente({ contratante, vinculado: null, encontrados: [cad()] })).toEqual({ tipo: "REUTILIZAR", clienteId: "cus_1", origem: "POR_DOCUMENTO" });
+  it("MESMO documento e MESMA organização, com vínculo válido (único, nome e documento conferem, dados completos): REUTILIZAR", () => {
+    expect(decidirCliente({ contratante, vinculados: [cad({ id: "cus_lig" })], encontrados: [], idsDeOutraOrganizacao: nenhuma })).toEqual({ tipo: "REUTILIZAR", clienteId: "cus_lig", origem: "VINCULADO" });
+    // cadastros irmãos com o mesmo documento, NÃO ligados a ninguém, não atrapalham o vínculo comprovado
+    expect(decidirCliente({ contratante, vinculados: [cad({ id: "cus_lig" })], encontrados: [cad({ id: "cus_irmao" })], idsDeOutraOrganizacao: nenhuma })).toMatchObject({ tipo: "REUTILIZAR", clienteId: "cus_lig" });
   });
 
-  it("cadastro já ligado à organização e válido: REUTILIZAR sem depender da busca por documento", () => {
-    expect(decidirCliente({ contratante, vinculado: cad({ id: "cus_lig" }), encontrados: [cad({ id: "cus_outro" })] })).toEqual({ tipo: "REUTILIZAR", clienteId: "cus_lig", origem: "VINCULADO" });
+  it("MESMO documento em OUTRA organização: o cadastro dela nunca é usado (BLOQUEAR), nem quando é o único com o documento", () => {
+    const outra = new Set(["cus_da_outra"]);
+    const d = decidirCliente({ contratante, vinculados: [], encontrados: [cad({ id: "cus_da_outra" })], idsDeOutraOrganizacao: outra });
+    expect(d.tipo).toBe("BLOQUEAR");
+    if (d.tipo === "BLOQUEAR") {
+      expect(d.motivo).toMatch(/outra organiza/);
+      expect(d.mensagem).not.toMatch(/outra organiza/i); // a mensagem ao usuário não revela nada de outra organização
+      expect(d.mensagem).toMatch(/suporte/);
+    }
+    // cadastro ligado a esta organização mas TAMBÉM a outra (compartilhado): bloqueia
+    const comp = decidirCliente({ contratante, vinculados: [cad({ id: "cus_comp" })], encontrados: [], idsDeOutraOrganizacao: new Set(["cus_comp"]) });
+    expect(comp.tipo).toBe("BLOQUEAR");
+    if (comp.tipo === "BLOQUEAR") expect(comp.motivo).toMatch(/compartilhado/);
+  });
+
+  it("CLIENTE SEM VÍNCULO: existe cadastro com o documento no Asaas (mesmo nome e completo), mas nada o liga a esta organização ⇒ BLOQUEAR", () => {
+    const d = decidirCliente({ contratante, vinculados: [], encontrados: [cad()], idsDeOutraOrganizacao: nenhuma });
+    expect(d.tipo).toBe("BLOQUEAR");
+    if (d.tipo === "BLOQUEAR") {
+      expect(d.motivo).toMatch(/sem vínculo comprovado/);
+      expect(d.mensagem).toMatch(/suporte/);
+      expect(d.mensagem).toMatch(/duplicidade/);
+    }
+  });
+
+  it("MAIS DE UM cadastro correspondente: sem vínculo ⇒ BLOQUEAR (ambíguo); vários ligados à organização ⇒ BLOQUEAR", () => {
+    const sem = decidirCliente({ contratante, vinculados: [], encontrados: [cad({ id: "a" }), cad({ id: "b" })], idsDeOutraOrganizacao: nenhuma });
+    expect(sem.tipo).toBe("BLOQUEAR");
+    if (sem.tipo === "BLOQUEAR") expect(sem.motivo).toMatch(/ambíguo/);
+    const lig = decidirCliente({ contratante, vinculados: [cad({ id: "a" }), cad({ id: "b" })], encontrados: [], idsDeOutraOrganizacao: nenhuma });
+    expect(lig.tipo).toBe("BLOQUEAR");
+    if (lig.tipo === "BLOQUEAR") expect(lig.motivo).toMatch(/ambíguo/);
   });
 
   it.each([
     ["incompleto", cad({ phone: null, mobilePhone: null }), /incompleto.*telefone/],
     ["com nome diferente", cad({ name: "Outra Empresa" }), /nome do cadastro não confere/],
-  ])("cadastro existente %s: BLOQUEAR com motivo (e mensagem clara ao usuário)", (_n, c, motivo) => {
-    const d = decidirCliente({ contratante, vinculado: null, encontrados: [c] });
+    ["com documento diferente", cad({ cpfCnpj: "11144477735" }), /documento do cadastro é diferente/],
+  ])("cadastro LIGADO à organização que não serve (%s): BLOQUEAR, sem cair em criar outro nem em outro cadastro", (_n, c, motivo) => {
+    const d = decidirCliente({ contratante, vinculados: [c], encontrados: [cad({ id: "cus_outro" })], idsDeOutraOrganizacao: nenhuma });
     expect(d.tipo).toBe("BLOQUEAR");
-    if (d.tipo === "BLOQUEAR") {
-      expect(d.motivo).toMatch(motivo);
-      expect(d.mensagem).toMatch(/duplicidade/);
-      expect(d.mensagem).toMatch(/suporte/);
-    }
+    if (d.tipo === "BLOQUEAR") expect(d.motivo).toMatch(motivo);
   });
 
-  it("cadastro de OUTRO documento nunca serve (e, vindo da busca por documento, nem entra na decisão)", () => {
-    expect(motivoDeNaoServir(cad({ cpfCnpj: "11144477735" }), contratante)).toMatch(/documento do cadastro é diferente/);
-    expect(decidirCliente({ contratante, vinculado: null, encontrados: [cad({ cpfCnpj: "11144477735" })] })).toEqual({ tipo: "CRIAR" });
+  it("cadastro ligado que foi REMOVIDO no Asaas deixa de contar (não há o que duplicar): segue pela busca por documento", () => {
+    expect(decidirCliente({ contratante, vinculados: [cad({ id: "cus_lig", deleted: true })], encontrados: [], idsDeOutraOrganizacao: nenhuma })).toEqual({ tipo: "CRIAR" });
   });
 
-  it("dois ou mais cadastros vivos com o documento: BLOQUEAR (ambíguo); cadastro removido é ignorado", () => {
-    const dois = decidirCliente({ contratante, vinculado: null, encontrados: [cad({ id: "a" }), cad({ id: "b" })] });
-    expect(dois.tipo).toBe("BLOQUEAR");
-    expect(decidirCliente({ contratante, vinculado: null, encontrados: [cad({ id: "a", deleted: true }), cad({ id: "b" })] })).toEqual({ tipo: "REUTILIZAR", clienteId: "b", origem: "POR_DOCUMENTO" });
-    expect(decidirCliente({ contratante, vinculado: null, encontrados: [cad({ id: "a", deleted: true })] })).toEqual({ tipo: "CRIAR" });
-  });
-
-  it("cadastro ligado à organização que NÃO serve bloqueia (não cai em criar outro nem em outro cadastro por documento)", () => {
-    const d = decidirCliente({ contratante, vinculado: cad({ id: "cus_lig", phone: null, mobilePhone: null }), encontrados: [cad({ id: "cus_outro" })] });
-    expect(d.tipo).toBe("BLOQUEAR");
-    // removido no Asaas: deixa de contar e a busca por documento decide
-    expect(decidirCliente({ contratante, vinculado: cad({ id: "cus_lig", deleted: true }), encontrados: [] })).toEqual({ tipo: "CRIAR" });
+  it("a mensagem ao usuário é sempre a mesma, genérica e segura (não diferencia os motivos internos)", () => {
+    const msgs = new Set<string>();
+    for (const d of [
+      decidirCliente({ contratante, vinculados: [], encontrados: [cad()], idsDeOutraOrganizacao: nenhuma }),
+      decidirCliente({ contratante, vinculados: [], encontrados: [cad({ id: "x" })], idsDeOutraOrganizacao: new Set(["x"]) }),
+      decidirCliente({ contratante, vinculados: [cad({ phone: null, mobilePhone: null })], encontrados: [], idsDeOutraOrganizacao: nenhuma }),
+    ]) if (d.tipo === "BLOQUEAR") msgs.add(d.mensagem);
+    expect(msgs.size).toBe(1);
   });
 });
 

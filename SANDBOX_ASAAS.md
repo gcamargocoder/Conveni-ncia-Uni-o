@@ -219,7 +219,7 @@ Dois Checkouts hospedados recorrentes (R$ 5,00, mensal, 1º vencimento hoje, `en
 | Assinatura criada pelo Checkout (ACTIVE) e 1ª cobrança `CONFIRMED` | **COMPROVADO** |
 | `checkoutSession` na assinatura **e** na cobrança, igual ao id do Checkout | **COMPROVADO** (é o vínculo usado pelo sistema) |
 | `externalReference` do Checkout na assinatura e na cobrança | **FALHOU** (nulo): nunca é requisito |
-| `customerData` com CPF repetido | **Cria cliente NOVO** (comprovado): por isso o sistema usa `customer` para reaproveitar |
+| `customerData` com CPF repetido | **Cria cliente NOVO** (comprovado): por isso o sistema usa `customer`, mas só para cadastro já ligado à organização no nosso banco (o documento sozinho não autoriza) |
 | `S/N` em `addressNumber` na página hospedada | **COMPROVADO** (aceito e gravado no cliente) |
 | `endDate` pedido = `endDate` devolvido | **COMPROVADO** |
 | `maxPayments` no GET da assinatura criada pelo Checkout | **Não é devolvido**: não se declara limite confirmado por esse campo (estado `ENDDATE_CONFIRMADO`) |

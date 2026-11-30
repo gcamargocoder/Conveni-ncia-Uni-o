@@ -73,6 +73,7 @@ class FakeAsaas implements AsaasApi {
     return this.clientesNoAsaas.filter((c) => c.cpfCnpj === doc);
   }
   async obterCliente(id: string) {
+    if (this.falhaObterCliente) throw this.falhaObterCliente;
     const c = this.clientesNoAsaas.find((x) => x.id === id);
     if (!c) throw new AsaasErro("cliente não encontrado", 404, false);
     return c;
@@ -85,6 +86,7 @@ class FakeAsaas implements AsaasApi {
   gets = 0;
   falhaObter: AsaasErro | null = null;
   falhaBuscaCliente: AsaasErro | null = null;
+  falhaObterCliente: AsaasErro | null = null;
   criouClientes = 0;
   falhaPut: AsaasErro | null = null;
   /** PUT responde 200 mas não grava (simula um limite que não "pega"). */
@@ -373,9 +375,20 @@ describe("vínculo Checkout → assinatura → contrato pelo checkoutSession (ex
   });
 });
 
-// =========================================================================== 5–6. CLIENTE DO ASAAS (sem duplicação)
-describe("cliente do Asaas: reaproveita o cadastro confirmado e nunca duplica em silêncio", () => {
-  it("sem cadastro no Asaas: o Checkout cria o cliente pelo customerData (nada a reaproveitar)", async () => {
+// =========================================================================== 5–6. CLIENTE DO ASAAS (sem duplicar e SEM vazar entre organizações)
+/** Liga, no NOSSO banco, um cliente do Asaas a uma organização (assinatura antiga já encerrada: não impede nova contratação). */
+async function ligarCliente(organizacaoId: string, customerId: string) {
+  const plano = await prisma.plano.findUniqueOrThrow({ where: { codigo: "ANUAL" } });
+  return prisma.assinatura.create({ data: { organizacao_id: organizacaoId, plano_id: plano.id, estado: "CANCELADA", asaas_customer_id: customerId } });
+}
+const tentarContratar = async (plano: "ANUAL" | "MENSAL" = "MENSAL") => {
+  const aceiteId = await aceitar(plano);
+  return iniciarCheckout({ organizacaoId: ids.org, planoCodigo: plano, usuarioId: ids.admin, ip: "10.0.0.1", api, appUrl: APP, aceiteId });
+};
+const outraOrganizacao = async () => (await prisma.organizacao.create({ data: { nome: "Outra Loja Ficticia Ltda", documento: DOC2 } })).id;
+
+describe("cliente do Asaas: reaproveita só cadastro LIGADO à organização e nunca duplica nem vaza entre organizações", () => {
+  it("sem vínculo e sem nenhum cadastro com o documento: o Checkout cria o cliente pelo customerData (nada a reaproveitar)", async () => {
     await iniciarSemAssinatura("MENSAL");
     const e = api.checkouts[0].entrada;
     expect(e.customerId).toBeUndefined();
@@ -384,8 +397,10 @@ describe("cliente do Asaas: reaproveita o cadastro confirmado e nunca duplica em
     expect(corpoDoCheckout(e)).not.toHaveProperty("customer");
   });
 
-  it("cadastro existente com o MESMO documento e nome, completo: usa `customer` (sem customerData), nada é criado", async () => {
+  it("MESMO documento e MESMA organização, com vínculo válido no nosso banco: usa `customer` (sem customerData) e não cria nada; a busca por documento nem é feita", async () => {
+    await ligarCliente(ids.org, "cus_existente");
     api.clientesNoAsaas = [cadastro({ id: "cus_existente" })];
+    api.falhaBuscaCliente = new AsaasErro("a busca por documento não deveria ser usada com vínculo", 500, false);
     await iniciarSemAssinatura("MENSAL");
     const e = api.checkouts[0].entrada;
     expect(e.customerId).toBe("cus_existente");
@@ -396,36 +411,107 @@ describe("cliente do Asaas: reaproveita o cadastro confirmado e nunca duplica em
     expect(api.criouClientes).toBe(0);
   });
 
-  it.each([
-    ["cadastro incompleto (sem telefone e endereço)", [cadastro({ phone: null, address: null, addressNumber: null })]],
-    ["nome diferente do contratante (identidade não confirmada)", [cadastro({ name: "Outra Pessoa Ltda" })]],
-    ["dois cadastros com o mesmo documento (ambíguo)", [cadastro({ id: "cus_a" }), cadastro({ id: "cus_b" })]],
-  ])("existe cadastro que não pode ser reaproveitado (%s): o Checkout NÃO é criado, nada é duplicado e a mensagem é clara", async (_nome, cadastros) => {
-    api.clientesNoAsaas = cadastros;
-    const aceiteId = await aceitar("MENSAL");
-    await expect(iniciarCheckout({ organizacaoId: ids.org, planoCodigo: "MENSAL", usuarioId: ids.admin, ip: "10.0.0.1", api, appUrl: APP, aceiteId })).rejects.toMatchObject({ codigo: "CLIENTE_ASAAS_NAO_REUTILIZAVEL" });
+  it("o vínculo também vale quando vem do histórico de assinaturas do contrato ou de um Checkout anterior da mesma organização", async () => {
+    const plano = await prisma.plano.findUniqueOrThrow({ where: { codigo: "MENSAL" } });
+    const a = await prisma.assinatura.create({ data: { organizacao_id: ids.org, plano_id: plano.id, estado: "CANCELADA" } });
+    const ct = await prisma.contrato.create({ data: { assinatura_id: a.id, ciclo_numero: 1, tipo: "MENSAL", valor_mensal_centavos: V_MENSAL, inicio: new Date("2025-01-04"), status: "CANCELADO", aceite_em: new Date("2025-01-04") } });
+    await prisma.contratoAssinaturaAsaas.create({ data: { contrato_id: ct.id, asaas_subscription_id: "sub_historica", asaas_customer_id: "cus_do_historico", origem: "DIRETA", estado: "SUBSTITUIDA" } });
+    api.clientesNoAsaas = [cadastro({ id: "cus_do_historico" })];
+    await iniciarSemAssinatura("MENSAL");
+    expect(api.checkouts[0].entrada.customerId).toBe("cus_do_historico");
+  });
+
+  it("MESMO documento em OUTRA organização: o cadastro dela NÃO é usado; o Checkout não é criado e a mensagem não revela a outra organização", async () => {
+    const outra = await outraOrganizacao();
+    await ligarCliente(outra, "cus_da_outra");
+    api.clientesNoAsaas = [cadastro({ id: "cus_da_outra" })];
+    await expect(tentarContratar()).rejects.toMatchObject({ codigo: "CLIENTE_ASAAS_NAO_REUTILIZAVEL", message: expect.not.stringMatching(/outra/i) });
     expect(api.checkouts).toHaveLength(0);
     expect(api.criouClientes).toBe(0);
     const ck = await prisma.licencaCheckout.findFirstOrThrow({ where: { organizacao_id: ids.org } });
     expect(ck.status).toBe("FALHA");
-    expect(ck.motivo).toMatch(/não reaproveitável/);
+    expect(ck.motivo).toMatch(/outra organização/); // o motivo fica só na auditoria interna
+    expect(await prisma.contrato.count()).toBe(0);
+  });
+
+  it("cadastro compartilhado: ligado a esta organização E a outra ⇒ bloqueia (mesmo sendo o vínculo da própria organização)", async () => {
+    const outra = await outraOrganizacao();
+    await ligarCliente(ids.org, "cus_compartilhado");
+    await ligarCliente(outra, "cus_compartilhado");
+    api.clientesNoAsaas = [cadastro({ id: "cus_compartilhado" })];
+    await expect(tentarContratar()).rejects.toMatchObject({ codigo: "CLIENTE_ASAAS_NAO_REUTILIZAVEL" });
+    expect(api.checkouts).toHaveLength(0);
+    expect((await prisma.licencaCheckout.findFirstOrThrow({ where: { organizacao_id: ids.org } })).motivo).toMatch(/compartilhado/);
+  });
+
+  it("CLIENTE SEM VÍNCULO: existe cadastro igual (mesmo documento, nome e dados completos) mas nada o liga a esta organização ⇒ bloqueia, não reaproveita", async () => {
+    api.clientesNoAsaas = [cadastro({ id: "cus_sem_vinculo" })];
+    await expect(tentarContratar()).rejects.toMatchObject({ codigo: "CLIENTE_ASAAS_NAO_REUTILIZAVEL" });
+    expect(api.checkouts).toHaveLength(0);
+    expect(api.criouClientes).toBe(0);
+    const ck = await prisma.licencaCheckout.findFirstOrThrow({ where: { organizacao_id: ids.org } });
+    expect(ck.status).toBe("FALHA");
+    expect(ck.motivo).toMatch(/sem vínculo comprovado/);
     expect(await historico("CHECKOUT_CLIENTE_BLOQUEADO")).toBe(1);
     expect(await prisma.contrato.count()).toBe(0);
   });
 
-  it("falha ao consultar o Asaas: o Checkout não é criado (não arrisca duplicar) e a nova tentativa funciona", async () => {
-    api.falhaBuscaCliente = new AsaasErro("fora do ar", 503, true);
-    const aceiteId = await aceitar("MENSAL");
-    await expect(iniciarCheckout({ organizacaoId: ids.org, planoCodigo: "MENSAL", usuarioId: ids.admin, ip: "10.0.0.1", api, appUrl: APP, aceiteId })).rejects.toMatchObject({ codigo: "ASAAS_INDISPONIVEL" });
+  it("MAIS DE UM cadastro correspondente (sem vínculo) ⇒ bloqueia; dois cadastros diferentes ligados à organização ⇒ bloqueia", async () => {
+    api.clientesNoAsaas = [cadastro({ id: "cus_a" }), cadastro({ id: "cus_b" })];
+    await expect(tentarContratar()).rejects.toMatchObject({ codigo: "CLIENTE_ASAAS_NAO_REUTILIZAVEL" });
     expect(api.checkouts).toHaveLength(0);
+    await ligarCliente(ids.org, "cus_a");
+    await ligarCliente(ids.org, "cus_b");
+    await expect(tentarContratar()).rejects.toMatchObject({ codigo: "CLIENTE_ASAAS_NAO_REUTILIZAVEL" });
+    expect(api.checkouts).toHaveLength(0);
+    expect(api.criouClientes).toBe(0);
+  });
+
+  it.each([
+    ["incompleto (sem telefone e endereço)", { phone: null, address: null, addressNumber: null }],
+    ["com nome diferente do contratante", { name: "Outra Pessoa Ltda" }],
+  ])("cadastro LIGADO à organização que não serve (%s): o Checkout NÃO é criado e nada é duplicado", async (_nome, defeito) => {
+    await ligarCliente(ids.org, "cus_ligado");
+    api.clientesNoAsaas = [cadastro({ id: "cus_ligado", ...defeito })];
+    await expect(tentarContratar()).rejects.toMatchObject({ codigo: "CLIENTE_ASAAS_NAO_REUTILIZAVEL" });
+    expect(api.checkouts).toHaveLength(0);
+    expect(api.criouClientes).toBe(0);
+    expect((await prisma.licencaCheckout.findFirstOrThrow({ where: { organizacao_id: ids.org } })).status).toBe("FALHA");
+  });
+
+  it("cadastro ligado que NÃO existe mais no Asaas (404) deixa de contar: sem cadastro com o documento, o Checkout cria pelo customerData", async () => {
+    await ligarCliente(ids.org, "cus_sumiu");
+    api.clientesNoAsaas = [];
+    await iniciarSemAssinatura("MENSAL");
+    expect(api.checkouts[0].entrada.customerData).toMatchObject({ cpfCnpj: DOC });
+    expect(api.checkouts[0].entrada.customerId).toBeUndefined();
+  });
+
+  it("CONSULTA INDISPONÍVEL ou inconclusiva (busca por documento ou consulta do cadastro ligado): o Checkout não é criado, a falha é registrada e a nova tentativa funciona", async () => {
+    // sem vínculo: a busca por documento falha
+    api.falhaBuscaCliente = new AsaasErro("fora do ar", 503, true);
+    await expect(tentarContratar()).rejects.toMatchObject({ codigo: "ASAAS_INDISPONIVEL" });
+    expect(api.checkouts).toHaveLength(0);
+    // com vínculo: a consulta do cadastro ligado falha (5xx) ou vem sem informação utilizável
     api.falhaBuscaCliente = null;
-    const aceite2 = await aceitar("MENSAL");
-    const r = await iniciarCheckout({ organizacaoId: ids.org, planoCodigo: "MENSAL", usuarioId: ids.admin, ip: "10.0.0.1", api, appUrl: APP, aceiteId: aceite2 });
+    await ligarCliente(ids.org, "cus_ligado");
+    api.clientesNoAsaas = [cadastro({ id: "cus_ligado" })];
+    api.falhaObterCliente = new AsaasErro("limite de requisições", 429, true);
+    await expect(tentarContratar()).rejects.toMatchObject({ codigo: "ASAAS_INDISPONIVEL" });
+    api.falhaObterCliente = new AsaasErro("resposta sem o id do cliente", null, false);
+    await expect(tentarContratar()).rejects.toMatchObject({ codigo: "ASAAS_INDISPONIVEL" });
+    expect(api.checkouts).toHaveLength(0);
+    expect(api.criouClientes).toBe(0);
+    expect(await prisma.licencaCheckout.count({ where: { status: "FALHA" } })).toBe(3);
+    // voltou ao ar: funciona
+    api.falhaObterCliente = null;
+    const r = await tentarContratar();
     expect(r.link).toMatch(/^https:\/\/sandbox\.asaas\.com\//);
-    expect(api.checkouts).toHaveLength(1);
+    expect(api.checkouts[0].entrada.customerId).toBe("cus_ligado");
   });
 
   it("o cadastro NÃO é alterado: o simulador só recebe consultas (nenhum cliente criado, completado ou apagado)", async () => {
+    await ligarCliente(ids.org, "cus_intocado");
     api.clientesNoAsaas = [cadastro({ id: "cus_intocado" })];
     const antes = JSON.stringify(api.clientesNoAsaas);
     await iniciarSemAssinatura("ANUAL");
