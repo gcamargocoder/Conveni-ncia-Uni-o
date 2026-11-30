@@ -112,26 +112,26 @@ model Produto {
 }
 
 model Venda {
-  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  funcionario_id  String    @db.Uuid
-  cliente_id      String?   @db.Uuid
-  usuario_id      String?   @db.Uuid // login autenticado que registrou (≠ funcionário do PDV)
-  forma_pagamento String
-  total           Decimal   @default(0) @db.Decimal(10, 2)
-  desconto        Decimal?  @db.Decimal(10, 2) // desconto EFETIVO total em reais (qualquer modalidade); null/0 = sem desconto
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  funcionario_id     String    @db.Uuid
+  cliente_id         String?   @db.Uuid
+  usuario_id         String?   @db.Uuid // login autenticado que registrou (≠ funcionário do PDV)
+  forma_pagamento    String
+  total              Decimal   @default(0) @db.Decimal(10, 2)
+  desconto           Decimal?  @db.Decimal(10, 2) // desconto EFETIVO total em reais (qualquer modalidade); null/0 = sem desconto
   // Descontos do PDV: modalidades mutuamente exclusivas (NONE | ITEM | SALE), garantidas por CHECK e triggers no banco.
-  desconto_modo      String   @default("NONE")
+  desconto_modo      String    @default("NONE")
   desconto_tipo      String? // só SALE: "valor" | "percentual" (como o operador informou)
-  desconto_informado Decimal? @db.Decimal(10, 2) // só SALE: reais ou percentual digitado
-  subtotal           Decimal? @db.Decimal(10, 2) // soma dos itens SEM desconto; null = venda antiga (vale o total)
-  valor_recebido  Decimal?  @db.Decimal(10, 2)
-  troco           Decimal?  @db.Decimal(10, 2)
-  cancelada       Boolean   @default(false)
-  dispositivo     String?
-  created_at      DateTime  @default(now()) @db.Timestamptz(6) // gravação/recebimento NO SERVIDOR (confiável)
-  ocorrido_em     DateTime? @db.Timestamptz(6) // quando a venda aconteceu segundo o dispositivo (validado); null = venda antiga
-  updated_at      DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
-  deleted_at      DateTime? @db.Timestamptz(6)
+  desconto_informado Decimal?  @db.Decimal(10, 2) // só SALE: reais ou percentual digitado
+  subtotal           Decimal?  @db.Decimal(10, 2) // soma dos itens SEM desconto; null = venda antiga (vale o total)
+  valor_recebido     Decimal?  @db.Decimal(10, 2)
+  troco              Decimal?  @db.Decimal(10, 2)
+  cancelada          Boolean   @default(false)
+  dispositivo        String?
+  created_at         DateTime  @default(now()) @db.Timestamptz(6) // gravação/recebimento NO SERVIDOR (confiável)
+  ocorrido_em        DateTime? @db.Timestamptz(6) // quando a venda aconteceu segundo o dispositivo (validado); null = venda antiga
+  updated_at         DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  deleted_at         DateTime? @db.Timestamptz(6)
 
   funcionario      Funcionario           @relation(fields: [funcionario_id], references: [id])
   cliente          Cliente?              @relation(fields: [cliente_id], references: [id])
@@ -148,17 +148,17 @@ model Venda {
 }
 
 model ItemVenda {
-  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  venda_id       String   @db.Uuid
-  produto_id     String   @db.Uuid
-  quantidade     Decimal  @db.Decimal(10, 3)
-  preco_unitario Decimal  @db.Decimal(10, 2) // preço COBRADO por unidade (já com o desconto do produto): os relatórios somam este valor
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  venda_id           String   @db.Uuid
+  produto_id         String   @db.Uuid
+  quantidade         Decimal  @db.Decimal(10, 3)
+  preco_unitario     Decimal  @db.Decimal(10, 2) // preço COBRADO por unidade (já com o desconto do produto): os relatórios somam este valor
   // Snapshot do desconto por produto. preco_original = preco_unitario + desconto_unitario; null = item antigo (sem desconto).
   preco_original     Decimal? @db.Decimal(10, 2)
   desconto_unitario  Decimal  @default(0) @db.Decimal(10, 2)
   desconto_tipo      String? // "valor" | "percentual"
   desconto_informado Decimal? @db.Decimal(10, 2) // reais por unidade ou percentual digitado
-  created_at     DateTime @default(now()) @db.Timestamptz(6)
+  created_at         DateTime @default(now()) @db.Timestamptz(6)
 
   venda   Venda   @relation(fields: [venda_id], references: [id])
   produto Produto @relation(fields: [produto_id], references: [id])
@@ -480,15 +480,15 @@ model CaixaConflito {
 // autorização do mesmo funcionário, permissão, login e escopo (tipo/valor/alvo): o funcionario_id enviado
 // pelo aparelho, sozinho, não autoriza nada.
 model AutorizacaoCaixa {
-  id             String   @id @db.Uuid
-  funcionario_id String   @db.Uuid
-  usuario_id     String?  @db.Uuid
+  id             String    @id @db.Uuid
+  funcionario_id String    @db.Uuid
+  usuario_id     String?   @db.Uuid
   permissao      String
   escopo         String
-  expira_em      DateTime @db.Timestamptz(6)
+  expira_em      DateTime  @db.Timestamptz(6)
   // Preenchido, na MESMA transação que grava a operação, quando a autorização é usada. Uso único.
   consumida_em   DateTime? @db.Timestamptz(6)
-  created_at     DateTime @default(now()) @db.Timestamptz(6)
+  created_at     DateTime  @default(now()) @db.Timestamptz(6)
 
   @@index([expira_em])
   @@map("autorizacoes_caixa")
@@ -505,13 +505,26 @@ model Organizacao {
   nome           String
   documento      String? // CPF/CNPJ (só dígitos), exigido pelo Asaas para criar o cliente
   email_cobranca String?
+  // Dados de cobrança (exigidos pelo Checkout do Asaas); vêm do aceite do contrato.
+  telefone       String?
+  cep            String?
+  logradouro     String?
+  numero         String?
+  complemento    String?
+  bairro         String?
+  cidade         String?
+  uf             String?
   created_at     DateTime @default(now()) @db.Timestamptz(6)
   updated_at     DateTime @default(now()) @updatedAt @db.Timestamptz(6)
 
   assinaturas  Assinatura[]
+  interrupcoes LicencaInterrupcao[]
   notificacoes LicencaNotificacao[]
   historico    LicencaHistorico[]
   checkouts    LicencaCheckout[]
+  aceites      ContratoAceite[]
+  multas       MultaCancelamento[]
+  restituicoes Restituicao[]
 
   @@map("organizacoes")
 }
@@ -536,57 +549,80 @@ model Plano {
 }
 
 model Assinatura {
-  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  organizacao_id          String    @db.Uuid
-  plano_id                String    @db.Uuid
-  estado                  String    @default("AGUARDANDO_PAGAMENTO") // último estado calculado (lib/licenca/politica.ts)
-  asaas_customer_id       String?
-  conciliada_ok_em        DateTime? @db.Timestamptz(6) // última conciliação com o Asaas que DEU CERTO
-  conciliacao_tentada_em  DateTime? @db.Timestamptz(6)
-  cancelamento_pedido_em  DateTime? @db.Timestamptz(6)
-  cancelamento_motivo     String?
-  cancelamento_efetivo_em DateTime? @db.Date // fim do período já pago: depois dele o acesso é encerrado
+  id                          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizacao_id              String    @db.Uuid
+  plano_id                    String    @db.Uuid
+  estado                      String    @default("AGUARDANDO_PAGAMENTO") // último estado calculado (lib/licenca/politica.ts)
+  asaas_customer_id           String?
+  conciliada_ok_em            DateTime? @db.Timestamptz(6) // última conciliação com o Asaas que DEU CERTO
+  conciliacao_tentada_em      DateTime? @db.Timestamptz(6)
+  cancelamento_pedido_em      DateTime? @db.Timestamptz(6)
+  cancelamento_motivo         String?
+  cancelamento_efetivo_em     DateTime? @db.Date // fim do período já pago: depois dele o acesso é encerrado
+  /// Tipo do pedido: RESCISAO_ANTECIPADA (multa de 20%, calculada e informada, NUNCA cobrada automaticamente) | ARREPENDIMENTO (sem multa) | APOS_PRAZO_MINIMO (sem multa)
+  cancelamento_tipo           String?
+  cancelamento_multa_centavos Int? // multa calculada NO PEDIDO (informativa; a cobrança, se houver, é manual e fora do sistema)
+  cancelamento_demonstrativo  Json? // demonstrativo (parcelas restantes, saldo, 20%) calculado no pedido
   // Ação manual do administrador da plataforma (sempre com justificativa e auditoria): SUSPENSA | LIBERADA
-  override_estado         String?
-  override_motivo         String?
-  override_por            String?   @db.Uuid
-  override_em             DateTime? @db.Timestamptz(6)
-  override_ate            DateTime? @db.Date // LIBERADA vence nesta data (no máximo 30 dias)
-  created_at              DateTime  @default(now()) @db.Timestamptz(6)
-  updated_at              DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  override_estado             String?
+  override_motivo             String?
+  override_por                String?   @db.Uuid
+  override_em                 DateTime? @db.Timestamptz(6)
+  override_ate                DateTime? @db.Date // LIBERADA vence nesta data (no máximo 30 dias)
+  created_at                  DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at                  DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
 
-  organizacao  Organizacao          @relation(fields: [organizacao_id], references: [id])
-  plano        Plano                @relation(fields: [plano_id], references: [id])
+  organizacao  Organizacao           @relation(fields: [organizacao_id], references: [id])
+  plano        Plano                 @relation(fields: [plano_id], references: [id])
   contratos    Contrato[]
   cobrancas    Cobranca[]
   historico    LicencaHistorico[]
   notificacoes LicencaNotificacao[]
   cortesias    LicencaCortesia[]
+  aceites      ContratoAceite[]
+  multa        MultaCancelamento?
+  restituicoes Restituicao[]
+  financeiro   FinanceiroHistorico[]
+  interrupcoes LicencaInterrupcao[]
 
   @@index([organizacao_id])
   @@map("assinaturas")
 }
 
 model Contrato {
-  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  assinatura_id         String    @db.Uuid
-  ciclo_numero          Int // 1 = contratação; 2+ = renovações
-  tipo                  String // ANUAL | MENSAL (snapshot do plano)
-  valor_mensal_centavos Int // snapshot: mudar o preço do plano não altera contratos existentes
-  parcelas_previstas    Int? // ANUAL = 12; MENSAL = null
-  inicio                DateTime  @db.Date
-  fim                   DateTime? @db.Date // ANUAL: vencimento da 12ª parcela; MENSAL: null
-  status                String    @default("AGUARDANDO_PAGAMENTO") // AGUARDANDO_PAGAMENTO | ATIVO | ENCERRADO | CANCELADO
-  asaas_subscription_id String?   @unique
-  aceite_em             DateTime  @db.Timestamptz(6)
-  aceite_usuario_id     String?   @db.Uuid
-  aceite_ip             String?
-  created_at            DateTime  @default(now()) @db.Timestamptz(6)
-  updated_at            DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  id                         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assinatura_id              String    @db.Uuid
+  ciclo_numero               Int // 1 = contratação; 2+ = renovações
+  tipo                       String // ANUAL | MENSAL (snapshot do plano)
+  valor_mensal_centavos      Int // snapshot: mudar o preço do plano não altera contratos existentes
+  parcelas_previstas         Int? // ANUAL = 12; MENSAL = null
+  inicio                     DateTime  @db.Date
+  fim                        DateTime? @db.Date // ANUAL: vencimento da 12ª parcela; MENSAL: null
+  status                     String    @default("AGUARDANDO_PAGAMENTO") // AGUARDANDO_PAGAMENTO | ATIVO | ENCERRADO | CANCELADO
+  asaas_subscription_id      String?   @unique
+  aceite_em                  DateTime  @db.Timestamptz(6)
+  aceite_usuario_id          String?   @db.Uuid
+  aceite_ip                  String?
+  /// Limite de cobranças no Asaas (Plano A = 12): NAO_APLICAVEL | PENDENTE | CONFIRMADO | CORRIGIDO | NAO_CONFIRMADO
+  limite_asaas_status        String    @default("NAO_APLICAVEL") // + ENDDATE_CONFIRMADO
+  limite_asaas_esperado      Int?
+  limite_asaas_valor         Int? // maxPayments efetivamente devolvido pelo Asaas na última consulta
+  limite_asaas_verificado_em DateTime? @db.Timestamptz(6)
+  limite_asaas_tentativas    Int       @default(0)
+  limite_asaas_motivo        String?
+  /// Preenchido ANTES de nós mesmos cancelarmos a assinatura no Asaas: o eco SUBSCRIPTION_DELETED não é "interrupção".
+  asaas_encerrada_por_nos_em DateTime? @db.Timestamptz(6)
+  created_at                 DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at                 DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
 
-  assinatura Assinatura @relation(fields: [assinatura_id], references: [id])
-  cobrancas  Cobranca[]
-  checkout   LicencaCheckout?
+  assinatura   Assinatura           @relation(fields: [assinatura_id], references: [id])
+  interrupcoes LicencaInterrupcao[]
+  cobrancas    Cobranca[]
+  checkout     LicencaCheckout?     @relation("CheckoutContrato")
+  aceite       ContratoAceite?
+  /// Todas as assinaturas do Asaas que este contrato já teve (a VIVA é a única que gera cobranças).
+  assinaturasAsaas      ContratoAssinaturaAsaas[]
+  checkoutsRegularizacao LicencaCheckout[] @relation("CheckoutContratoAlvo")
 
   @@unique([assinatura_id, ciclo_numero])
   @@map("contratos")
@@ -608,8 +644,8 @@ model Cobranca {
   created_at       DateTime  @default(now()) @db.Timestamptz(6)
   updated_at       DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
 
-  contrato   Contrato   @relation(fields: [contrato_id], references: [id])
-  assinatura Assinatura @relation(fields: [assinatura_id], references: [id])
+  contrato   Contrato          @relation(fields: [contrato_id], references: [id])
+  assinatura Assinatura        @relation(fields: [assinatura_id], references: [id])
   cortesias  LicencaCortesia[]
 
   @@unique([contrato_id, numero_parcela])
@@ -722,12 +758,296 @@ model LicencaCheckout {
   contrato_id           String?   @unique @db.Uuid
   motivo                String?
   ultimo_evento_em      DateTime? @db.Timestamptz(6)
+  /// CONTRATACAO (cria o contrato) | REGULARIZACAO (liga uma assinatura nova a um contrato JÁ existente; nunca cria contrato nem parcelas)
+  finalidade            String    @default("CONTRATACAO")
+  contrato_alvo_id      String?   @db.Uuid
+  interrupcao_id        String?   @db.Uuid
+  parcelas_restantes    Int?
+  proximo_vencimento    DateTime? @db.Date
+  created_at            DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at            DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+
+  organizacao Organizacao     @relation(fields: [organizacao_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  contrato    Contrato?       @relation("CheckoutContrato", fields: [contrato_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  contratoAlvo Contrato?      @relation("CheckoutContratoAlvo", fields: [contrato_alvo_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "licenca_checkouts_contrato_alvo_fkey")
+  interrupcao LicencaInterrupcao? @relation(fields: [interrupcao_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "licenca_checkouts_interrupcao_fkey")
+  aceite      ContratoAceite?
+
+  @@index([organizacao_id, status])
+  @@index([contrato_alvo_id], map: "licenca_checkouts_contrato_alvo_idx")
+  @@map("licenca_checkouts")
+}
+
+/// Histórico das assinaturas do Asaas de cada contrato. No máximo UMA "VIVA" por contrato (índice parcial no banco).
+model ContratoAssinaturaAsaas {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  contrato_id           String    @db.Uuid
+  asaas_subscription_id String    @unique(map: "contrato_assinaturas_asaas_sub_key")
+  asaas_checkout_id     String?
+  asaas_customer_id     String?
+  origem                String // CONTRATACAO | REGULARIZACAO | DIRETA | LEGADO
+  estado                String    @default("VIVA") // VIVA | SUBSTITUIDA
+  vinculada_em          DateTime  @default(now()) @db.Timestamptz(6)
+  substituida_em        DateTime? @db.Timestamptz(6)
+  substituida_por       String?
+  pagamentos_anteriores Json?
+  created_at            DateTime  @default(now()) @db.Timestamptz(6)
+
+  contrato Contrato @relation(fields: [contrato_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "contrato_assinaturas_asaas_contrato_fkey")
+
+  @@index([contrato_id], map: "contrato_assinaturas_asaas_contrato_idx")
+  @@map("contrato_assinaturas_asaas")
+}
+
+// ---------------------------------------------------------------------------
+// Identidade da PLATAFORMA (SYSGC): administradores totalmente independentes dos usuários operacionais das
+// conveniências (tabela `usuarios`). Tabelas, senha, sessão e cookie próprios — nenhuma FK para o lado operacional.
+// ---------------------------------------------------------------------------
+
+model AdministradorPlataforma {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email             String    @unique // sempre minúsculo (CHECK no banco)
+  nome              String
+  senha_hash        String // Argon2id — nunca a senha
+  ativo             Boolean   @default(true)
+  senha_alterada_em DateTime? @db.Timestamptz(6)
+  ultimo_login_em   DateTime? @db.Timestamptz(6)
+  created_at        DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at        DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+
+  sessoes         SessaoPlataforma[]
+  multasTratadas  MultaCancelamento[] @relation("multaTratadaPor")
+  multasPerdoadas MultaCancelamento[] @relation("multaPerdoadaPor")
+  recebimentos    MultaRecebimento[]  @relation("recebimentoPor")
+  restAprovadas   Restituicao[]       @relation("restAprovadaPor")
+  restExecutadas  Restituicao[]       @relation("restExecutadaPor")
+  restCanceladas  Restituicao[]       @relation("restCanceladaPor")
+
+  @@map("administradores_plataforma")
+}
+
+model SessaoPlataforma {
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  administrador_id   String   @db.Uuid
+  token_hash         String   @unique // SHA-256 do token do cookie; o token em si nunca é gravado
+  expira_em          DateTime @db.Timestamptz(6) // inatividade (2 h, renovável)
+  expira_absoluta_em DateTime @db.Timestamptz(6) // teto (8 h, não renovável)
+  ultimo_uso_em      DateTime @default(now()) @db.Timestamptz(6)
+  ip                 String?
+  user_agent         String?
+  created_at         DateTime @default(now()) @db.Timestamptz(6)
+
+  administrador AdministradorPlataforma @relation(fields: [administrador_id], references: [id], onDelete: Cascade)
+
+  @@index([administrador_id])
+  @@index([expira_em])
+  @@map("sessoes_plataforma")
+}
+
+/// Trilha de auditoria da identidade da plataforma. SOMENTE ACRÉSCIMO (gatilho no banco bloqueia UPDATE/DELETE).
+/// Sem FK de propósito: o registro sobrevive a qualquer mudança no administrador. Nunca guarda senha, token nem hash.
+model AuditoriaPlataforma {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  evento           String // ver CHECK na migration
+  administrador_id String?  @db.Uuid
+  identificador    String? // SHA-256 truncado do e-mail informado (tentativas de e-mail desconhecido)
+  ip               String?
+  user_agent       String?
+  detalhes         Json?
+  criado_em        DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([criado_em])
+  @@index([administrador_id, criado_em])
+  @@map("auditoria_plataforma")
+}
+
+/// Prova do ACEITE do contrato eletrônico. SOMENTE ACRÉSCIMO: o banco recusa DELETE e qualquer UPDATE que mude a evidência
+/// (só os vínculos checkout/assinatura/contrato podem ser preenchidos, uma vez, de NULL para um valor). O hash SHA-256 é
+/// conferido pelo próprio PostgreSQL contra o texto gravado. Nada aqui vem do navegador: texto, plano, valor e identidade
+/// são montados e validados no servidor. `usuario_id` não tem FK (é o login da loja; a prova não pode depender dele).
+model ContratoAceite {
+  id                      String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizacao_id          String   @db.Uuid
+  finalidade              String   @default("CONTRATACAO") // CONTRATACAO | RENOVACAO
+  usuario_id              String?  @db.Uuid
+  usuario_nome            String?
+  usuario_email           String?
+  contratante_nome        String
+  contratante_documento   String
+  contratante_email       String?
+  // Dados de cobrança (parte da evidência imutável do aceite; nulos nos aceites antigos e nas renovações)
+  contratante_telefone    String?
+  contratante_cep         String?
+  contratante_logradouro  String?
+  contratante_numero      String?
+  contratante_complemento String?
+  contratante_bairro      String?
+  contratante_cidade      String?
+  contratante_uf          String?
+  plano_codigo            String // ANUAL | MENSAL
+  valor_mensal_centavos   Int
+  condicoes               Json // condições comerciais vigentes no aceite (prazo, parcelas, tolerância, multa, âncora...)
+  versao_contrato         String
+  conteudo                String // texto INTEGRAL e exato aceito
+  conteudo_sha256         String // SHA-256 (hex) do conteúdo; conferido pelo banco
+  checkbox_marcado        Boolean // sempre true (CHECK): sem caixa marcada não existe aceite
+  checkbox_texto          String // o texto exato da caixa que foi marcada
+  aceite_em               DateTime @default(now()) @db.Timestamptz(6)
+  data_referencia         DateTime @db.Date // dia civil em America/Sao_Paulo
+  ip                      String?
+  user_agent              String?
+  checkout_id             String?  @unique @db.Uuid
+  assinatura_id           String?  @db.Uuid
+  contrato_id             String?  @unique @db.Uuid
+  created_at              DateTime @default(now()) @db.Timestamptz(6)
+
+  organizacao Organizacao      @relation(fields: [organizacao_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  checkout    LicencaCheckout? @relation(fields: [checkout_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  assinatura  Assinatura?      @relation(fields: [assinatura_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  contrato    Contrato?        @relation(fields: [contrato_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([organizacao_id, aceite_em])
+  @@index([assinatura_id])
+  @@map("contrato_aceites")
+}
+
+// ---- Controle administrativo de multas e restituições (só registra; a execução é manual e fora do sistema) ----
+model MultaCancelamento {
+  id                       String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assinatura_id            String    @unique @db.Uuid
+  organizacao_id           String    @db.Uuid
+  valor_calculado_centavos Int
+  data_calculo             DateTime  @db.Date
+  parcelas                 Json
+  valor_final_centavos     Int?
+  tratada_em               DateTime? @db.Timestamptz(6)
+  tratada_por              String?   @db.Uuid
+  estado                   String    @default("PENDENTE") // PENDENTE | RECEBIDA | PERDOADA | SEM_VALOR
+  recebido_centavos        Int       @default(0)
+  perdoado_centavos        Int       @default(0)
+  perdoada_em              DateTime? @db.Timestamptz(6)
+  data_perdao              DateTime? @db.Date
+  perdoada_por             String?   @db.Uuid
+  justificativa_perdao     String?
+  created_at               DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at               DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+
+  assinatura   Assinatura               @relation(fields: [assinatura_id], references: [id], onDelete: Restrict)
+  organizacao  Organizacao              @relation(fields: [organizacao_id], references: [id], onDelete: Restrict)
+  recebimentos MultaRecebimento[]
+  tratadaPor   AdministradorPlataforma? @relation("multaTratadaPor", fields: [tratada_por], references: [id], onDelete: Restrict)
+  perdoadaPor  AdministradorPlataforma? @relation("multaPerdoadaPor", fields: [perdoada_por], references: [id], onDelete: Restrict)
+
+  @@index([estado])
+  @@map("multas_cancelamento")
+}
+
+model MultaRecebimento {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  multa_id        String   @db.Uuid
+  valor_centavos  Int
+  recebido_em     DateTime @db.Date
+  registrado_por  String   @db.Uuid
+  comprovante_ref String?
+  observacao      String?
+  chave           String
+  created_at      DateTime @default(now()) @db.Timestamptz(6)
+
+  multa         MultaCancelamento       @relation(fields: [multa_id], references: [id], onDelete: Restrict)
+  registradoPor AdministradorPlataforma @relation("recebimentoPor", fields: [registrado_por], references: [id], onDelete: Restrict)
+
+  @@unique([multa_id, chave], map: "multa_recebimentos_multa_chave_key")
+  @@index([multa_id])
+  @@map("multa_recebimentos")
+}
+
+model Restituicao {
+  id                        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assinatura_id             String    @db.Uuid
+  organizacao_id            String    @db.Uuid
+  origem                    String // DESCONTINUACAO | ARREPENDIMENTO | OUTRO
+  motivo                    String
+  estado                    String    @default("PENDENTE") // PENDENTE | APROVADA | EXECUTADA | CANCELADA
+  valor_calculado_centavos  Int
+  valor_aprovado_centavos   Int?
+  valor_restituido_centavos Int?
+  solicitada_em             DateTime  @default(now()) @db.Timestamptz(6)
+  solicitada_por_tipo       String // CLIENTE | ADMIN | SISTEMA
+  solicitada_por            String?   @db.Uuid
+  aprovada_em               DateTime? @db.Timestamptz(6)
+  aprovada_por              String?   @db.Uuid
+  executada_em              DateTime? @db.Date
+  executada_registrada_em   DateTime? @db.Timestamptz(6)
+  executada_por             String?   @db.Uuid
+  cancelada_em              DateTime? @db.Timestamptz(6)
+  cancelada_por             String?   @db.Uuid
+  justificativa             String?
+  observacoes               String?
+  comprovante_ref           String?
+  chave                     String?   @unique
+  detalhes                  Json?
+  created_at                DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at                DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+
+  assinatura   Assinatura               @relation(fields: [assinatura_id], references: [id], onDelete: Restrict)
+  organizacao  Organizacao              @relation(fields: [organizacao_id], references: [id], onDelete: Restrict)
+  aprovadaPor  AdministradorPlataforma? @relation("restAprovadaPor", fields: [aprovada_por], references: [id], onDelete: Restrict)
+  executadaPor AdministradorPlataforma? @relation("restExecutadaPor", fields: [executada_por], references: [id], onDelete: Restrict)
+  canceladaPor AdministradorPlataforma? @relation("restCanceladaPor", fields: [cancelada_por], references: [id], onDelete: Restrict)
+
+  @@index([estado])
+  @@index([assinatura_id])
+  @@map("restituicoes")
+}
+
+model FinanceiroHistorico {
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  entidade           String // MULTA | RESTITUICAO
+  entidade_id        String   @db.Uuid
+  assinatura_id      String   @db.Uuid
+  operacao           String
+  estado_anterior    String?
+  estado_novo        String?
+  valores_anteriores Json?
+  valores_novos      Json?
+  ator_tipo          String // ADMIN | CLIENTE | SISTEMA
+  ator_id            String?  @db.Uuid
+  justificativa      String?
+  created_at         DateTime @default(now()) @db.Timestamptz(6)
+
+  assinatura Assinatura @relation(fields: [assinatura_id], references: [id], onDelete: Restrict)
+
+  @@index([entidade, entidade_id, created_at], map: "financeiro_historico_entidade_idx")
+  @@index([assinatura_id, created_at], map: "financeiro_historico_assinatura_id_created_at_idx")
+  @@map("financeiro_historico")
+}
+
+/// Interrupção da recorrência no Asaas (SUBSCRIPTION_DELETED/INACTIVATED): inicia o prazo de regularização de 7 dias corridos.
+/// Somente de acréscimo (trigger no banco); o contrato, as parcelas e o histórico nunca são apagados por ela.
+model LicencaInterrupcao {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizacao_id        String    @db.Uuid
+  assinatura_id         String    @db.Uuid
+  contrato_id           String    @db.Uuid
+  asaas_subscription_id String
+  origem                String // WEBHOOK | CONCILIACAO
+  evento                String
+  inicio                DateTime  @db.Date // dia civil (America/Sao_Paulo) da interrupção
+  ultimo_dia            DateTime  @db.Date // inicio + 7: último dia com acesso liberado; a suspensão vale no dia seguinte
+  estado                String    @default("ABERTA") // ABERTA | REGULARIZADA
+  detectada_em          DateTime  @default(now()) @db.Timestamptz(6)
+  encerrada_em          DateTime? @db.Timestamptz(6)
+  encerrada_motivo      String?
   created_at            DateTime  @default(now()) @db.Timestamptz(6)
   updated_at            DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
 
   organizacao Organizacao @relation(fields: [organizacao_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  contrato    Contrato?   @relation(fields: [contrato_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  assinatura  Assinatura  @relation(fields: [assinatura_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  contrato    Contrato    @relation(fields: [contrato_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  checkoutsRegularizacao LicencaCheckout[]
 
-  @@index([organizacao_id, status])
-  @@map("licenca_checkouts")
+  @@unique([contrato_id, asaas_subscription_id], map: "licenca_interrupcoes_contrato_sub_uk")
+  @@index([estado])
+  @@index([assinatura_id])
+  @@map("licenca_interrupcoes")
 }
