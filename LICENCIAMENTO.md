@@ -17,8 +17,16 @@ dados de licenciamento. O único ponto de contato é a **porta de entrada** (`ve
 | Cliente HTTP do Asaas (somente backend) | `services/licenca/asaas.client.ts` |
 | Bloqueio no servidor | `lib/licenca/guarda.ts` + `lib/auth/servidor.ts` |
 | Webhook | `app/api/webhooks/asaas/route.ts` (**único** `route.ts` do sistema) |
-| Telas | `/assinatura` (cliente), `/assinatura/plataforma` (proprietário do SaaS), faixa de aviso no topo |
+| Telas | `/assinatura` (cliente), `/plataforma` (painel central da SYSGC, com login próprio em `/plataforma/login`), faixa de aviso no topo |
 | Fila offline sob suspensão | `services/offline/worker-sincronizacao.service.ts`, `licenca-local.service.ts` |
+
+## Contrato eletrônico (aceite antes de contratar)
+
+O cliente só chega ao Checkout depois de **ler o contrato integral** e **aceitá-lo** (caixa desmarcada por padrão), e o aceite é
+registrado **no servidor, antes de qualquer chamada ao Asaas**, com a versão, o texto exato e o hash SHA-256 (tabela imutável
+`contrato_aceites`). Abrir o contrato, voltar do Checkout ou pagar sem aceite **não** é aceite. A renovação do Plano A também exige
+novo aceite. Cópia exata em PDF para o cliente (inclusive suspenso) e para a administração SYSGC. Detalhes, versionamento,
+demonstrativos de multa (20%) e de descontinuação e pendências jurídicas: **`CONTRATO.md`**.
 
 ## Planos (os DOIS têm contrato inicial de 12 meses)
 
@@ -27,7 +35,7 @@ dados de licenciamento. O único ponto de contato é a **porta de entrada** (`ve
 | Prazo | 12 meses, 12 parcelas mensais | mínimo de 12 meses; depois a recorrência **continua sozinha**, mês a mês, até o cliente cancelar |
 | Após a 12ª parcela | o contrato **termina**; **nenhuma** cobrança nova é criada; continuar exige **aceite expresso de um novo contrato** (nunca renova sozinho) | segue cobrando (a recorrência **não** termina no 12º mês) |
 | Asaas | assinatura com `maxPayments: 12` **e** `endDate` = vencimento da 12ª | assinatura **sem** `maxPayments`/`endDate` |
-| Cancelamento | o cliente só **registra o pedido**; a plataforma decide (nenhuma multa/saldo é calculada) | **só depois de cumprir os 12 meses** (ver abaixo) |
+| Cancelamento | **antes dos 12 meses**: pedido de rescisão antecipada (multa de 20% calculada e informada, **pendente** de tratamento da SYSGC); o contrato encerra sozinho na 12ª parcela | **antes dos 12 meses**: o mesmo pedido pendente; **depois**: cancela sem multa (ver abaixo) |
 
 Os códigos internos (`ANUAL`/`MENSAL`) foram mantidos de propósito: renomeá-los exigiria migration (os `CHECK` do banco os fixam). Os nomes comerciais
 ficam em `lib/licenca/contrato.ts` (`ROTULO_PLANO`); `planos.nome` no banco não é usado na interface. **Não houve migration nesta etapa.**
@@ -64,16 +72,28 @@ ficam em `lib/licenca/contrato.ts` (`ROTULO_PLANO`); `planos.nome` no banco não
   cobrança prevalece (é o que o cliente paga), mas **qualquer divergência em relação ao calendário interno é registrada** (`VENCIMENTO_AJUSTADO_PELO_ASAAS` em `licenca_historico`)
   e a âncora interna nunca muda. Recomenda-se validar o comportamento dos dias 29–31 no **sandbox** antes de ativar.
 
-### Cancelamento do Plano B (recorrência contínua)
+### Cancelamento antecipado (DOIS planos), arrependimento e cancelamento depois dos 12 meses
 
-- **Antes de completar os 12 meses** (`hoje < âncora + 12 meses`): o servidor **recusa** (`PRAZO_MINIMO`) — pela tela e por **chamada direta** à Server Action; nada é gravado.
-  A interface apenas espelha: mostra a data a partir da qual o cancelamento fica disponível e não exibe o botão.
-- **Do dia em que o prazo termina em diante**: o administrador da loja pode cancelar. Isso **interrompe as cobranças futuras** (as a vencer a partir do fim do período já pago ficam
-  `CANCELADA`) e repassa o cancelamento ao Asaas. **Nada é apagado**: contratos, parcelas, pagamentos confirmados e histórico permanecem intactos (testado: as linhas das parcelas pagas ficam idênticas).
-  Parcelas **vencidas e não pagas continuam sendo dívida** e bloqueiam nova contratação. O acesso segue até o fim do período já pago.
-- **Nenhuma multa, saldo devedor ou penalidade** é calculada (depende de definição contratual/jurídica). O Asaas **não oferece** prazo mínimo nem bloqueio de cancelamento (a doc não prevê);
-  por isso a garantia é **interna**.
-- Cancelamento antecipado por exceção (negociação comercial) **não tem fluxo** para o Plano B nesta versão.
+Quatro coisas diferentes, que o sistema NÃO mistura: **pedido** (o cliente pede), **tratamento** (a SYSGC aprova e define a data efetiva),
+**encerramento efetivo** (o estado vira `CANCELADA` quando a data efetiva passa) e **cancelamento da recorrência** (a assinatura no Asaas).
+
+- **Antes de completar os 12 meses (Plano A ou B) = rescisão antecipada.** O cliente vê o **demonstrativo** (`simularCancelamentoAction`): a multa é
+  **20% do saldo das mensalidades restantes** do compromisso inicial (as que vencem depois de hoje), parcela a parcela. Para confirmar precisa marcar a
+  **ciência** da multa (o servidor exige `cienteDaMulta === true`). O pedido fica **PENDENTE**: não encerra nada, não cancela a recorrência no Asaas,
+  não cria cobrança (nem da multa) e o acesso e as mensalidades seguem normais. A multa **não é cobrada automaticamente**: a SYSGC a trata **manualmente, fora do sistema**.
+  Fica registrado (`assinaturas.cancelamento_tipo/multa/demonstrativo` + `licenca_historico` `CANCELAMENTO_SOLICITADO`) e a SYSGC recebe um aviso.
+- **Tratamento** (`aprovarCancelamento`, painel SYSGC, com justificativa e data efetiva): recalcula a multa com a **data efetiva** e a registra no histórico
+  (`multaFinalCentavos`, `tratamentoDaMulta: manual`), cancela as cobranças futuras e a recorrência no Asaas (uma vez). Só depois da data efetiva o estado vira `CANCELADA`.
+  **Não existe registro do recebimento da multa** no sistema (pendência): hoje só se calcula e informa.
+- **Direito de arrependimento** (7 dias corridos da contratação, CDC art. 49): pedido `tipo: ARREPENDIMENTO`, **sem multa** (o banco recusa multa nesse tipo), também
+  PENDENTE; a restituição legal é tratada manualmente. Passado o 7º dia o servidor recusa (`ARREPENDIMENTO_FORA_DO_PRAZO`); escolher "cancelamento antecipado" dentro dos 7 dias **tem** multa.
+- **Plano B depois dos 12 meses** (do dia `âncora + 12 meses` em diante): cancela **sem multa**, na hora; interrompe as cobranças futuras (as a vencer a partir do fim do período
+  já pago ficam `CANCELADA`) e repassa o cancelamento ao Asaas; o acesso segue até o fim do período pago. **Nada é apagado** (parcelas pagas ficam idênticas).
+- **Plano A** continua **encerrando sozinho após as 12 parcelas**, sem renovação automática; depois disso não há o que cancelar (`JA_ENCERRADA`) nem multa.
+- **Idempotente**: repetir o pedido (clique duplicado, requisições simultâneas) devolve o pedido existente (`repetido: true`), sem novo histórico, aviso ou multa; a multa **não é recalculada**.
+- **Descontinuação pela SYSGC** (Cláusula 14): dispensa das parcelas futuras, sem multa e sem indenização; devolução **integral** da mensalidade paga por período que não poderá ser
+  disponibilizado; **nenhuma restituição proporcional por dia**; o período em curso no encerramento conta como utilizado (sinalizado em `emCurso`). Só cálculo e registro
+  (`DESCONTINUACAO_CALCULADA`), "pendente de execução administrativa manual": nada é restituído, estornado ou cobrado.
 
 ## Estados e tolerância (calculados no servidor, dia civil `America/Sao_Paulo`)
 
@@ -113,6 +133,74 @@ chamada de cancelamento ao Asaas). Aplica-se a tolerância de 7 dias e o cliente
 - O Asaas **não informa o motivo detalhado** da recusa no webhook (a documentação não traz esse campo): o aviso à plataforma diz "cobrança automática recusada".
   A documentação também **não descreve** novas tentativas automáticas nem cancelamento automático da assinatura após recusa — validar no sandbox.
 
+### Limite de 12 cobranças do Plano A no Asaas (proteção implementada; garantia NÃO comprovada)
+
+> **Comprovado no Sandbox:** a assinatura criada pelo Checkout **não devolve `maxPayments` no GET** (o `endDate` é devolvido). Por isso há o estado **`ENDDATE_CONFIRMADO`**: o PUT de `maxPayments` foi tentado e aceito, a consulta continua sem o campo e o **`endDate` consultado é exatamente o 12º vencimento** do contrato (`inicio + 11 meses`; o `fim` do contrato é o fim do prazo, não a última parcela). É um estado final **honesto**: o término está confirmado pela data; o `maxPayments` **não** está; a 13ª cobrança **não** está provada como impossível. O histórico registra `endDate` esperado/retornado, o resultado do PUT e a impossibilidade de ler o campo (`LIMITE_ASAAS_ENDDATE_CONFIRMADO`) e avisa a plataforma (INFO). Se o `endDate` não conferir, o estado continua `NAO_CONFIRMADO` com alerta crítico.
+
+O Checkout hospedado **não aceita `maxPayments`** (só `endDate`; a API aceita e **ignora** o campo, comprovado no Sandbox) e uma assinatura criada por ele volta **sem** `maxPayments`.
+Por isso, quando o Asaas cria a assinatura (`SUBSCRIPTION_CREATED`, e como repetição na conciliação/rotina), o sistema aplica a **proteção combinada** (`services/licenca/limite-asaas.service.ts`):
+
+1. o Checkout é criado com `endDate` = vencimento da 12ª parcela;
+2. consulta a assinatura direto no Asaas (`GET`) e confere `maxPayments` **exatamente** igual a `parcelas_previstas` (12);
+3. se diferente (ou ausente), corrige por `PUT /v3/subscriptions/{id}` com `{ maxPayments: 12 }`;
+4. **consulta de novo** e só então considera o limite confirmado — a resposta do `PUT` não é prova;
+5. grava no contrato `limite_asaas_status`: `PENDENTE` → `CONFIRMADO` (já vinha 12) | `CORRIGIDO` (corrigido e reconfirmado) | `NAO_CONFIRMADO` (qualquer falha: Asaas fora do ar, timeout, `PUT` recusado, valor diferente depois do `PUT`, Asaas não configurado);
+6. registra no histórico `LIMITE_ASAAS_DIVERGENTE` (valor encontrado), a correção tentada e o resultado (`LIMITE_ASAAS_CONFIRMADO` / `_CORRIGIDO` / `_NAO_CONFIRMADO`), e avisa a **plataforma** (aviso crítico, uma vez) quando não confirma; o painel `/plataforma` mostra o estado em cada assinatura;
+7. `NAO_CONFIRMADO`/`PENDENTE` são **repetidos** pela conciliação e pela rotina diária (intervalo mínimo de 1 h); falha de verificação **nunca** impede a contratação, mas **nunca** vira "confirmado por presunção".
+
+É idempotente: evento duplicado, reprocessado ou simultâneo repete consultas, mas a mudança de estado é condicional no banco (um registro, um aviso). Preserva as outras proteções: o **trigger** que impede a 13ª parcela e a **conciliação** que cancela o excedente no Asaas sem apagar pagamentos legítimos nem histórico.
+O **Plano B não é alterado** (sem `endDate`, sem limite, sem `PUT`).
+
+**O que foi comprovado no Sandbox (2026-11-29):** `maxPayments` e `endDate` são o mesmo limite para o Asaas (`maxPayments: 12` virou `endDate = 12º vencimento`; mudar o `endDate` recalcula `maxPayments`); uma assinatura criada só com `endDate` volta sem `maxPayments`; `PUT {maxPayments: 12}` **persiste** (o `GET` seguinte devolve 12 e o `endDate` não muda); depois do `DELETE`, `GET` devolve `deleted: true` e `status: INACTIVE`.
+**Validado só por testes automatizados:** a sequência consulta → `PUT` → reconsulta, as falhas e a concorrência (Asaas simulado).
+**Continua sem comprovação:** que o Asaas **não gerará uma cobrança além da 12ª**. O Sandbox não avança o relógio, e o `endDate`/`maxPayments`, o trigger e a conciliação **não provam isoladamente** essa garantia (a conciliação só age depois que uma 13ª já existe). A validação definitiva depende de um **teste controlado futuro** (ver `SANDBOX_ASAAS.md`).
+
+### Recorrência interrompida no Asaas: regularização de 7 dias corridos
+
+Quando o Asaas informa `SUBSCRIPTION_DELETED`/`SUBSCRIPTION_INACTIVATED` (ou a conciliação encontra `deleted: true`/`INACTIVE`) e **nós não encerramos** a assinatura, **não é cancelamento nem quitação**: é uma recorrência que parou de cobrar.
+
+- **Registro (`licenca_interrupcoes`, somente de acréscimo):** uma interrupção por contrato + assinatura do Asaas (UNIQUE: eventos duplicados, `DELETED` seguido de `INACTIVATED` e eventos simultâneos geram **uma só**), com o dia civil (`America/Sao_Paulo`) da interrupção e o último dia liberado (`inicio + 7`, imposto por CHECK). Histórico: `ASSINATURA_ENCERRADA_NO_ASAAS` e `RECORRENCIA_INTERROMPIDA`.
+- **Não abre prazo** quando o encerramento foi **nosso** (cancelamento aprovado, excedente do Plano A: o contrato guarda `asaas_encerrada_por_nos_em` **antes** de chamarmos o Asaas), quando o contrato está cancelado/encerrado, há cancelamento pedido ou todas as parcelas já foram pagas.
+- **Prazo (mesma convenção da tolerância):** dia 0 (o da interrupção) e dias 1 a 7 com **acesso liberado**; a partir do **dia 8**, `SUSPENSA`. Ex.: interrupção em 20/03 → liberado até 27/03 (inclusive; 27/03 às 22:30 em São Paulo ainda é liberado) → suspensão em 28/03. Se houver também parcela vencida, vale a suspensão **mais próxima**. Com a verificação no Asaas indisponível, a suspensão é adiada (falha de comunicação ≠ dívida). A liberação/suspensão manual da administração continua valendo.
+- **Preservação:** contrato, parcelas, valores, pagamentos, dívida e histórico não são alterados. As cobranças que o Asaas **removeu junto** com a assinatura **continuam devidas** (`PAYMENT_DELETED` com interrupção aberta não cancela a parcela; se ele chegou um instante antes, a parcela é restabelecida).
+- **Avisos diários ao cliente:** um por dia de regularização (dias 0 a 7) com a data final e a data de suspensão, chave `regul:{interrupção}:{dia}` (UNIQUE por assinatura+chave: reprocessar webhook, reavaliar ou rodar a rotina de novo não duplica); no último dia o título avisa "suspende amanhã". Um aviso de suspensão ao fim (uma vez) e avisos à plataforma (início e suspensão, uma vez cada). Operadores da loja **não** recebem esses avisos (só o administrador da loja); os avisos da plataforma nunca aparecem para o cliente.
+- **Regulariza** quando um **pagamento de parcela do contrato é confirmado** pelo Asaas (webhook ou conciliação) — dentro do prazo ou depois da suspensão (o acesso volta pela avaliação, com aviso de reativação) — ou quando a conciliação vê a assinatura **ativa de novo**. `REGULARIZADA` é estado final.
+- **Rotina diária independente do navegador:** `npm run licenca:rotina` (`services/licenca/rotina.service.ts`) reavalia as assinaturas, cria o aviso do dia, aplica a suspensão do prazo vencido, repete a verificação do limite do Plano A e reprocessa eventos com erro. É idempotente (pode rodar várias vezes) e cada etapa é isolada. **Agendar** em produção (ex.: serviço Cron do Railway `0 11 * * *`, 08:00 em São Paulo): sem agendamento, a avaliação continua acontecendo quando alguém abre a aplicação ou chega um webhook, mas não há suspensão "sozinha". O agendamento **não foi configurado** (nada foi publicado).
+- **Como o cliente regulariza:** (a) pagando a parcela em aberto pelo **link da fatura**, quando existir; (b) pelo botão **"Regularizar com cartão no Asaas"** da tela Assinatura (só administrador da loja), que abre o **Checkout de regularização** (seção abaixo); (c) falando com o suporte. **Não existe troca de cartão por API** (o cartão nunca passa pelo nosso servidor).
+
+### Vínculo Checkout → assinatura → contrato (por `checkoutSession`) e histórico das assinaturas do Asaas
+
+**Comprovado no Sandbox (Checkouts pagos em 29/11/2026):** a assinatura e a cobrança criadas pelo Checkout trazem o campo **`checkoutSession` = id do Checkout**, e o **`externalReference` vem NULO** (só aparece no evento `CHECKOUT_CREATED`). Por isso:
+
+- **O vínculo usa o `checkoutSession`.** O id do Checkout é gravado em `licenca_checkouts.asaas_checkout_id` **antes** de o link ir ao cliente. Quando o Asaas cria a assinatura (`SUBSCRIPTION_CREATED` ou o 1º evento de cobrança, em qualquer ordem), consultamos `GET /subscriptions/{id}` e ligamos pela sessão. `externalReference` é só informação auxiliar: **nunca é requisito**.
+- **Sem `checkoutSession` (nem referência nossa) nada é associado** — nem por CPF, valor ou horário. O evento fica em `ERRO` (pendente), é reprocessado pela rotina (`reprocessarEventosComErro`, até 20 tentativas) e a conciliação pela API tenta de novo. Assinatura com `checkoutSession` de **outro** Checkout é "não é nossa" (ignorada).
+- **Histórico (`contrato_assinaturas_asaas`):** todas as assinaturas do Asaas que um contrato já teve (`VIVA` ou `SUBSTITUIDA`, origem `CONTRATACAO` | `REGULARIZACAO` | `DIRETA` | `LEGADO`), com o Checkout, o cliente e, ao substituir, os ids das cobranças remotas que ela tinha. **No máximo uma `VIVA` por contrato** (índice parcial no banco: duas recorrências cobrando o mesmo contrato são impossíveis). `contratos.asaas_subscription_id` continua sendo a assinatura viva.
+- **Idempotência:** eventos duplicados, simultâneos e fora de ordem não criam contrato, parcela, assinatura nem histórico em duplicidade (trava no banco + UNIQUE no id da assinatura do Asaas).
+
+### Cliente do Asaas: sem duplicação
+
+**Comprovado:** `customerData` cria um cliente **novo** a cada Checkout, mesmo com o CPF repetido; `customer` (id) reaproveita o cadastro, **desde que ele já tenha telefone e endereço completos**, e é **exclusivo** com `customerData`. Regra (`lib/licenca/cliente-asaas.ts`, só leitura no Asaas — `GET /customers?cpfCnpj=` e `GET /customers/{id}`, ambos comprovados):
+
+- **Contratação nova:** consulta o Asaas. **Nenhum cadastro** com o documento ⇒ o Checkout cria pelo `customerData`. **Um** cadastro (ou o já ligado à organização) com o **mesmo documento (dígitos), nome (sem acento/caixa) e dados completos** ⇒ usa `customer`. **Qualquer outro caso** (incompleto, nome diferente, vários cadastros) ⇒ **o Checkout não é criado**, com a mensagem "já existe um cadastro seu no Asaas que não pode ser reaproveitado… fale com o suporte". Falha ao consultar também não cria o Checkout.
+- **O sistema nunca cria, completa, corrige nem apaga cadastros do Asaas** para resolver isso. O cadastro residual de testes `cus_000010177371` do Sandbox não é alterado.
+
+### Checkout de regularização (nova recorrência do MESMO contrato)
+
+`iniciarCheckoutRegularizacao` (`services/licenca/regularizacao-checkout.service.ts`; ação `regularizarRecorrenciaAction`, só administrador da loja, funciona com a assinatura suspensa):
+
+- **Só existe** com uma interrupção **aberta** da assinatura viva do contrato (contrato não cancelado/encerrado, sem cancelamento pedido). **Não cria contrato, assinatura nossa nem parcela e não exige novo aceite.**
+- **Cliente:** o cliente do Asaas **já ligado** à assinatura, por `customer` (nunca `customerData`), depois de conferir que o cadastro continua servindo; se não servir, interrompe com mensagem clara.
+- **Valor e datas decididos no servidor:** valor do contrato; 1ª cobrança **hoje** (o Asaas recusa data passada, comprovado); no **Plano A** o `endDate` fecha na **última parcela que falta** (`parcelas em aberto − 1` meses depois de hoje; nunca além das 12); **Plano B** continua sem fim. A multa de rompimento **não é cobrada** aqui (segue manual).
+- **Ligação:** quando o Asaas cria a assinatura (identificada pelo `checkoutSession`), `vincularRegularizacao` troca a recorrência **viva** do contrato: a anterior fica `SUBSTITUIDA` no histórico com os ids das cobranças remotas mortas; as parcelas **mantêm número, valor e vencimento original** (só perdem o id da cobrança remota morta). Recusa (revisão manual, registrada **uma vez**) se o cliente da assinatura for outro, o valor/ciclo divergir, o contrato foi cancelado ou a interrupção do Checkout já não é a da assinatura viva.
+- **Cobranças da recorrência nova** quitam as parcelas **devidas em ordem** (2ª, 3ª…), sem criar parcela além das 12 do Plano A e **sem alterar o vencimento original**. O limite esperado da recorrência (Plano A) passa a ser o que falta.
+- **Nada libera acesso por conta própria:** criar o Checkout, `CHECKOUT_PAID` e até a criação da assinatura **não regularizam**. Só a cobrança **CONFIRMED/RECEIVED** com o valor esperado quita a parcela, regulariza a interrupção e devolve o acesso (inclusive depois da suspensão). Sem pagamento, **os 7 dias seguem valendo** (suspensão no 8º dia) e contrato, parcelas e dívida ficam preservados.
+- **Eco tardio** de `SUBSCRIPTION_DELETED` da assinatura anterior (já substituída) é ignorado: não reabre interrupção.
+
+### Dados de cobrança do cliente (Checkout)
+
+O Checkout do Asaas **recusa** (HTTP 400, comprovado no Sandbox) um `customerData` sem telefone e endereço. Antes de ler o contrato o cliente informa: nome ou razão social, CPF/CNPJ, e-mail, **telefone com DDD**, **CEP, rua, número (ou S/N), bairro, cidade e estado** (complemento opcional). O CEP preenche rua, bairro, cidade e estado (consulta pública ViaCEP; só o CEP sai do servidor), tudo editável; se a consulta falhar, o preenchimento manual segue.
+**Tudo é validado no servidor** (`lib/licenca/dados-cobranca.ts`; nada é inventado ou preenchido sozinho) no preview, no aceite e de novo ao criar o Checkout. Os dados ficam gravados **com o aceite** (colunas `contratante_*`, parte da evidência **imutável**: o trigger do banco recusa alterá-las) e atualizam o cadastro da organização; o texto, a versão e o hash do contrato **não mudam**. Aceite sem esses dados (anterior à regra) não serve para o Checkout: o cliente refaz a etapa e aceita de novo. Um aceite com **outro** endereço nunca reaproveita o anterior. O `customerData` enviado usa só os campos comprovados no Sandbox (`phone`, `address`, `addressNumber`, `complement`, `postalCode`, `province`; o Asaas deriva a cidade do CEP); `"S/N"` no número **não foi testado** no Asaas. Nenhum dado de cartão é coletado, trafegado ou guardado.
+
 ### Cortesia administrativa (prazo adicional)
 
 Na área da plataforma, o administrador da plataforma vê a parcela pendente com os quatro marcos — **1. vencimento original · 2. fim dos 7 dias de tolerância ·
@@ -130,13 +218,38 @@ estiver pendente. Exige **quantidade de dias** e **justificativa** (≥ 10 carac
   digitação; não limita concessões sucessivas). Parcela ainda não vencida ou já paga/cancelada não aceita cortesia.
 - Ao terminar a cortesia sem pagamento, o acesso volta a ser suspenso.
 
+### Controle administrativo de multas e restituições (`/plataforma`)
+
+O sistema só **registra e acompanha** o que a SYSGC decide e executa **manualmente, fora dele**. Nada cobra, estorna, chama o Asaas ou envia mensagem.
+**Calculado ≠ decidido ≠ executado**: cada etapa tem estado, valor, data e responsável próprios. Serviço: `services/licenca/financeiro-admin.service.ts`;
+ações (só administrador da plataforma, responsável = sessão): `lib/plataforma/financeiro-actions.ts`; tela: `components/plataforma/FinanceiroPlataforma.tsx`.
+
+- **Multa** (`multas_cancelamento`, uma por assinatura): nasce **PENDENTE** no pedido de rescisão antecipada, com o valor calculado (20%), a data e as parcelas consideradas.
+  A aprovação do cancelamento grava o **valor final** (recalculado com a data efetiva), a data e o responsável. Só então aceita **recebimento** (valor + data + responsável +
+  comprovante opcional; cada recebimento é uma linha em `multa_recebimentos`, com chave de idempotência) ou **perdão** (justificativa ≥ 10 caracteres, data, responsável).
+  **Recebimento parcial** é suportado: o saldo é `final − recebido − perdoado` e a multa só vira **RECEBIDA** quando a soma fecha o valor final. Estados: `PENDENTE`, `RECEBIDA`,
+  `PERDOADA` (perdoa o saldo restante, mesmo após recebimento parcial) e `SEM_VALOR` (valor final zero). Multa zero não gera registro. Nunca é considerada recebida por ter sido calculada.
+- **Restituição** (`restituicoes`): origens `DESCONTINUACAO` (calculada pela regra integral, aberta por ação explícita), `ARREPENDIMENTO` (aberta no pedido do cliente, com o total já pago) e `OUTRO`
+  (manual, limitada ao total pago ainda não coberto por outra restituição, com chave de idempotência). Estados `PENDENTE → APROVADA → EXECUTADA`, ou `CANCELADA`. Guarda valor calculado,
+  aprovado e **efetivamente restituído**, datas e responsável de cada ação, justificativa, observações e referência do comprovante. Aprovar menos que o calculado exige justificativa;
+  **não executa sem valor, data e responsável**; **execução duplicada é recusada** (inclusive simultânea); no máximo uma restituição viva por assinatura para cada origem legal.
+- **Histórico e auditoria:** toda operação grava, **na mesma transação**, uma linha em `financeiro_historico` (estado anterior/novo, valores anteriores/novos, ator, justificativa) e um evento
+  `FINANCEIRO_ACAO` em `auditoria_plataforma`. Histórico e recebimentos são somente de acréscimo; multas e restituições **nunca são apagadas** e, depois de um estado final
+  (`RECEBIDA`, `PERDOADA`, `SEM_VALOR`, `EXECUTADA`, `CANCELADA`), **não mudam mais** — garantido por gatilhos e CHECKs no banco, além do serviço.
+- **Concorrência:** a linha da multa/restituição (ou a assinatura) é travada com `FOR UPDATE` antes de ler o estado; cliques repetidos usam chave de idempotência.
+- **Confirmação explícita:** o servidor exige `confirmar === true` em toda ação financeira; a tela só habilita o botão com a caixa marcada e dados coerentes.
+- **Direito de arrependimento — PENDENTE DE VALIDAÇÃO JURÍDICA:** o prazo de 7 dias continua contado da **data da contratação** (comportamento preservado; texto do contrato v1 não mudou). O marco legal pode
+  ser outro (disponibilização/recebimento do serviço, conforme a modalidade). O ponto único de troca é `marcoDoArrependimento` em `lib/contrato/regras.ts` (`MARCO_ARREPENDIMENTO`). Cada pedido registra as **datas
+  disponíveis para análise** (contratação, aceite, criação da assinatura, primeiro pagamento, solicitação) no histórico e na restituição, e a tela da SYSGC sinaliza a pendência. O arrependimento **nunca gera multa**
+  e a incerteza jurídica nunca gera cobrança.
+
 ### Diferença entre inadimplência, cortesia e cancelamento contratual
 
 | | O que é | Efeito no contrato | Efeito na dívida | Efeito no acesso |
 |---|---|---|---|---|
 | Inadimplência / falha de cartão | parcela vencida e não paga | nenhum (segue vigente) | permanece | liberado por 7 dias; depois suspenso |
 | Cortesia | prazo adicional concedido pela plataforma | nenhum | permanece (não quita) | adia (ou restabelece por prazo) a suspensão |
-| Cancelamento contratual | Plano B só após 12 meses; Plano A por pedido analisado | encerra/interrompe cobranças futuras | parcelas vencidas continuam dívida | segue até o fim do período pago |
+| Cancelamento contratual | pedido pendente antes dos 12 meses (multa de 20% calculada, cobrança manual); Plano B sem multa depois | só o tratamento da SYSGC encerra/interrompe cobranças futuras | parcelas vencidas continuam dívida | segue até o fim do período pago |
 
 - **Falha de comunicação com o Asaas não é inadimplência.** Com a integração configurada, antes de suspender por atraso o sistema
   precisa de uma conciliação bem-sucedida recente (6 h). Se o Asaas não responde, a suspensão é **adiada** (acesso liberado) e tentada
@@ -151,7 +264,7 @@ estiver pendente. Exige **quantidade de dias** e **justificativa** (≥ 10 carac
 
 - **Servidor**: toda Server Action passa por `verificarAcesso`; licença suspensa ⇒ `{ ok:false, codigo:"LICENCA_SUSPENSA" }`
   (inclusive chamadas diretas fora da interface). Páginas: `exigirSessao` redireciona para `/assinatura`.
-  Só têm `licenca: "isento"` as ações da tela Assinatura; só `/assinatura`, `/assinatura/plataforma` e `/suporte` usam `permitirSuspensa`.
+  Só têm `licenca: "isento"` as ações da tela Assinatura; só `/assinatura` (e o redirecionamento antigo `/assinatura/plataforma`) e `/suporte` usam `permitirSuspensa`. A administração da plataforma não depende de licença nenhuma.
   Testes varrem o código para impedir novas exceções.
 - **Fail-open**: se o próprio módulo de licença der **erro interno**, o acesso é mantido e o erro é logado. Um defeito de cobrança jamais
   para o caixa. Sem assinatura registrada, também não bloqueia (implantação ainda não contratada).
@@ -191,7 +304,7 @@ estiver pendente. Exige **quantidade de dias** e **justificativa** (≥ 10 carac
 | `ASAAS_AMBIENTE` | `sandbox` (padrão) ou `production` | homologação: sandbox · produção: `production` |
 | `ASAAS_API_KEY` | chave da API (segredo) | sandbox: chave de sandbox · produção: chave de produção |
 | `ASAAS_WEBHOOK_TOKEN` | token do webhook, 32–255 caracteres (segredo; não pode ser a API key) | ambos |
-| `PLATAFORMA_ADMIN_EMAILS` | e-mails (vírgula) do administrador da **plataforma** | ambos |
+| `PLATAFORMA_ADMIN_EMAILS` | e-mails (vírgula) autorizados a administrar a **plataforma** — segunda barreira: o e-mail também precisa ser de um administrador ativo da plataforma (tabela própria). Sem a variável, ninguém acessa | ambos |
 
 ## O que depende de configuração de conta no Asaas
 
@@ -209,6 +322,7 @@ estiver pendente. Exige **quantidade de dias** e **justificativa** (≥ 10 carac
 2. Revisar o **texto das condições contratuais** (`components/assinatura/formatacao.ts`; hoje é texto-base) e as regras de **cancelamento antecipado do anual** e de **multa/saldo** (nada é calculado automaticamente).
 3. Validar comercialmente a **tolerância de 7 dias** (já implementada para os dois planos) e a **carência de 10 dias após o fim do contrato do Plano A**.
    Decidir como o cliente **trocará o cartão** (hoje só pelo link da fatura do Asaas; a troca pela API exigiria o cartão passar pelo servidor) e validar no **sandbox** o comportamento de cartão recusado (tentativas, status, notificações do Asaas).
+   **Antes de produção, também:** agendar `npm run licenca:rotina` (cron diário) e fazer um **teste controlado** que comprove que o Asaas não gera a 13ª cobrança do Plano A (a proteção de `maxPayments` está implementada, mas a garantia não está comprovada).
 4. Configurar `ASAAS_*`, `PLATAFORMA_ADMIN_EMAILS` e o webhook; testar tudo no **sandbox** (confirmar pagamento, forçar vencimento — ações de sandbox do Asaas).
 5. Backup lógico de produção antes do deploy (a migration é aditiva e só cria tabelas novas e os 2 planos sem preço).
 6. Publicar **com `LICENCIAMENTO_ATIVO` desligado**; contratar o cliente real; só então ligar o bloqueio. **Reversão:** remover/trocar `LICENCIAMENTO_ATIVO` e reiniciar — o acesso volta imediatamente, sem perda de dados.
@@ -220,24 +334,26 @@ Dentro do sistema, com **dois destinos** (`licenca_notificacoes.destino`):
 - **Cliente** (faixa no topo + lista na tela Assinatura): pagamento pendente no vencimento; **falha de pagamento** (cobrança automática não aprovada: parcela, vencimento,
   valor, tolerância de 7 dias, data exata da suspensão e orientação para atualizar o cartão/pagar a fatura); segundo aviso durante a tolerância (com a data); suspensão;
   cortesia concedida (nova data); renovação (30/15/7 dias); pagamento confirmado; renovação confirmada; reativação (a mensagem diz se foi por **pagamento** ou por **cortesia**); cancelamento.
-- **Administração da plataforma** (área `/assinatura/plataforma`, "Avisos para a administração"): inadimplência (empresa, parcela, vencimento, valor, motivo, dias de
+- **Administração da plataforma** (painel `/plataforma`, "Avisos para a administração"): inadimplência (empresa, parcela, vencimento, valor, motivo, dias de
   tolerância transcorridos e se há cortesia vigente) e suspensão. O cliente **nunca** vê (nem marca como lidos) os avisos da plataforma.
 
-Cada notificação nasce **uma única vez** (UNIQUE `assinatura_id + chave`, com chave por cobrança/concessão): eventos de webhook repetidos ou reavaliações não duplicam.
+Cada notificação nasce **uma única vez** (UNIQUE `assinatura_id + chave`, com chave por cobrança/concessão; o aviso diário da regularização usa interrupção + dia civil): eventos de webhook repetidos ou reavaliações não duplicam.
 **E-mail e outros canais externos: não implementados nesta versão** — todas ficam com `email_status = NAO_CONFIGURADO` (o sistema nunca registra um envio que não
 aconteceu). Hoje a plataforma só é avisada **dentro do sistema**: ninguém é avisado se não abrir a área.
 
 ## Administração da plataforma
 
-`/assinatura/plataforma`: só para quem é `admin` **e** tem e-mail em `PLATAFORMA_ADMIN_EMAILS` (o administrador da loja não passa — não libera nem suspende a própria assinatura).
+`/plataforma` (login em `/plataforma/login`): só para um **administrador da plataforma** ativo, com sessão própria e e-mail em `PLATAFORMA_ADMIN_EMAILS`. É uma identidade **independente** dos usuários das conveniências (ver "Identidade da plataforma (SYSGC)" em `AUTENTICACAO.md`): o administrador da loja, mesmo logado, não passa — não libera nem suspende a própria assinatura. O endereço antigo `/assinatura/plataforma` só redireciona para `/plataforma`. O painel mostra apenas dados de licenciamento: **nenhum dado de vendas, estoque ou caixa**.
 Clientes e assinaturas, **inadimplência e cortesia** (quatro marcos de data, histórico de cada concessão com quem concedeu), avisos para a administração,
 planos/preços, eventos do Asaas (reprocessar), auditoria (`licenca_historico`, somente de acréscimo), conciliar, suspender/liberar (justificativa ≥ 10 caracteres),
 aprovar cancelamento de contrato anual.
 
 ## Modelo de dados (resumo)
 
+`contrato_aceites` (prova do aceite, somente de acréscimo, hash conferido pelo PostgreSQL) liga checkout → contrato → assinatura; ver `CONTRATO.md`.
+
 `organizacoes` (cliente/tenant) · `planos` · `assinaturas` · `contratos` (ciclo 1 = contratação, 2+ = renovações; snapshot de valor) ·
 `cobrancas` (uma por mensalidade; UNIQUE por contrato+parcela e por id do Asaas) · `eventos_asaas` (webhook bruto, idempotente) ·
-`licenca_historico` (auditoria imutável) · `licenca_cortesias` (concessões de cortesia, imutável) · `licenca_notificacoes`. Garantias no banco: no máximo 1 assinatura vigente por organização,
+`contrato_assinaturas_asaas` (assinaturas do Asaas de cada contrato: uma `VIVA` + as `SUBSTITUIDA`) · `licenca_historico` (auditoria imutável) · `licenca_cortesias` (concessões de cortesia, imutável) · `licenca_notificacoes` · `licenca_interrupcoes` (recorrência interrompida e prazo de 7 dias, somente de acréscimo) · `contratos.limite_asaas_*` (limite de 12 do Plano A no Asaas). Garantias no banco: no máximo 1 assinatura vigente por organização,
 no máximo 12 cobranças em contrato anual, 1 contrato por ciclo, ação manual sempre com justificativa e autor, histórico só de acréscimo.
 O sistema atual é de **uma loja por implantação**: tudo é escopado por `organizacao_id` e a organização da instalação é a mais antiga (pronto para multi-cliente, mas a interface do cliente enxerga só a da instalação).

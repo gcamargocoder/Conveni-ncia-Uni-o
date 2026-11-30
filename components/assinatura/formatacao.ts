@@ -31,13 +31,16 @@ export const ROTULO_SITUACAO_COBRANCA: Record<string, { texto: string; classe: s
   CANCELADA: { texto: "Cancelada", classe: "text-slate-500" },
 };
 
-/** Texto-base das condições. Sujeito à revisão comercial/jurídica ANTES da ativação em produção (ver LICENCIAMENTO.md). */
+/**
+ * Resumo das condições (o texto que vale é o CONTRATO INTEGRAL aceito, versionado em lib/contrato). Sujeito à revisão
+ * comercial/jurídica ANTES da ativação em produção (ver LICENCIAMENTO.md). Este resumo não pode contradizer o contrato.
+ */
 export const CONDICOES_CONTRATUAIS = [
   "Os dois planos têm contrato inicial de 12 meses. O vencimento mensal é sempre no dia em que o contrato foi celebrado (em meses sem esse dia, vence no último dia do mês e volta ao dia original no mês seguinte). A primeira mensalidade vence no dia da contratação.",
-  "Plano anual fechado: 12 mensalidades. A 12ª mensalidade encerra o contrato e nenhuma nova cobrança é criada. Para continuar, você aceita expressamente um novo contrato: a renovação nunca é automática. Avisamos 30 dias antes do término e durante o último mês.",
-  "Plano anual com recorrência contínua: prazo mínimo de 12 meses, sem possibilidade de cancelar a recorrência nesse período. Depois dos 12 meses a cobrança mensal continua automaticamente até você cancelar. O cancelamento interrompe só as cobranças futuras: contratos, parcelas, pagamentos e histórico são preservados, e o acesso segue até o fim do período já pago.",
+  "Plano A — Anual Fechado: 12 mensalidades de preço fixo. A 12ª mensalidade encerra o contrato e nenhuma nova cobrança é criada. Para continuar, você aceita expressamente um novo contrato: a renovação nunca é automática. Avisamos 30 dias antes do término e durante o último mês.",
+  "Plano B — Anual com Recorrência Contínua: prazo mínimo de 12 meses. Depois dos 12 meses a cobrança mensal continua automaticamente, com reajuste anual pelo IPCA/IBGE (quando positivo) e aviso prévio de 30 dias, até você cancelar. Depois do período mínimo você cancela sem multa; o cancelamento interrompe só as cobranças futuras: contratos, parcelas, pagamentos e histórico são preservados, e o acesso segue até o fim do período já pago.",
   "Pagamento em atraso: no dia do vencimento a parcela vence normalmente. A partir do dia seguinte você tem 7 dias corridos de tolerância, com o sistema liberado e avisos com a data exata. Sem pagamento confirmado até o fim do sétimo dia, o acesso operacional é suspenso a partir do dia seguinte (vence dia 15: tolerância de 16 a 22, suspensão no dia 23). Se o cartão for recusado, cancelado ou expirar, é uma falha de pagamento: seu contrato continua vigente e a parcela segue pendente; atualize o cartão ou pague pelo link da fatura. A administração pode conceder um prazo adicional de cortesia, que não quita a parcela.",
-  "Durante a suspensão você continua podendo entrar, consultar e pagar as cobranças, falar com o suporte e sair. Nenhum dado seu é apagado ou alterado, e as vendas já registradas no aparelho ficam guardadas e são enviadas depois da regularização.",
+  "Durante a suspensão você continua podendo entrar, consultar e pagar as cobranças, baixar o contrato aceito, falar com o suporte e sair. Nenhum dado seu é apagado ou alterado, e as vendas já registradas no aparelho ficam guardadas e são enviadas depois da regularização.",
   "O pagamento confirmado regulariza a assinatura e libera o acesso automaticamente. A confirmação vem do banco/Asaas, nunca apenas do retorno da página de pagamento.",
-  "Cancelamento antecipado: no plano anual fechado o pedido é registrado e analisado conforme as condições contratuais acordadas com a SYSGC; no plano com recorrência contínua ele não é possível antes dos 12 meses. Nenhuma multa, saldo devedor ou penalidade é calculada automaticamente por este sistema.",
+  "Rescisão antecipada por sua iniciativa, antes de completar o compromisso inicial de 12 meses: multa de 20% sobre o saldo das mensalidades restantes do período mínimo, calculada e informada pela SYSGC (o sistema não a cobra automaticamente). O direito de arrependimento previsto em lei é preservado. Se a SYSGC descontinuar o sistema, você fica dispensado das parcelas futuras, sem multa nem indenização, e recebe de volta o que pagou por períodos que não poderá usar.",
 ];

@@ -1,6 +1,5 @@
 import { PainelAssinatura } from "@/components/assinatura/PainelAssinatura";
 import { exigirSessao } from "@/lib/auth/servidor";
-import { ehAdminPlataforma } from "@/lib/licenca/config";
 import { obterPainel } from "@/services/licenca/painel.service";
 
 export const dynamic = "force-dynamic";
@@ -12,5 +11,5 @@ export default async function AssinaturaPage({ searchParams }: { searchParams: P
   const retorno = checkout === "sucesso" || checkout === "cancelado" || checkout === "expirado" ? checkout : null;
   const sessao = await exigirSessao({ permitirSuspensa: true });
   const painel = await obterPainel();
-  return <PainelAssinatura painel={painel} ehAdmin={sessao.usuario.papel === "admin"} ehPlataforma={ehAdminPlataforma(sessao.usuario)} retornoCheckout={retorno} />;
+  return <PainelAssinatura painel={painel} ehAdmin={sessao.usuario.papel === "admin"} retornoCheckout={retorno} />;
 }

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { acaoDoEventoDeCobranca, centavosDoValor, instanteDoEvento, statusInternoDoPagamento, validarCorpoWebhook } from "../asaas-eventos";
-import { configAsaas, ehAdminPlataforma, emailsAdminPlataforma, licenciamentoAtivo, tokenDoWebhook, URL_BASE_ASAAS } from "../config";
+import { configAsaas, emailAutorizadoPlataforma, emailsAdminPlataforma, licenciamentoAtivo, tokenDoWebhook, URL_BASE_ASAAS } from "../config";
 import { cnpjValido, cpfValido, documentoValido } from "../documento";
 import { AsaasErro, criarAsaasApi } from "@/services/licenca/asaas.client";
 
@@ -70,14 +70,17 @@ describe("configuração: ambiente, segredos e administrador da plataforma", () 
     expect(tokenDoWebhook({ ASAAS_WEBHOOK_TOKEN: "curto" } as unknown as NodeJS.ProcessEnv)).toBeNull();
     expect(tokenDoWebhook({ ASAAS_WEBHOOK_TOKEN: "x".repeat(40) } as unknown as NodeJS.ProcessEnv)).toBe("x".repeat(40));
   });
-  it("administrador da plataforma = papel admin E e-mail listado; sem a variável, ninguém", () => {
+  it("e-mail autorizado da plataforma = consta em PLATAFORMA_ADMIN_EMAILS; sem a variável (ou vazia), ninguém", () => {
     const env = { PLATAFORMA_ADMIN_EMAILS: " Dono@Sysgc.com , outro@x.com " } as unknown as NodeJS.ProcessEnv;
     expect(emailsAdminPlataforma(env)).toEqual(["dono@sysgc.com", "outro@x.com"]);
-    expect(ehAdminPlataforma({ papel: "admin", email: "dono@sysgc.com" }, env)).toBe(true);
-    expect(ehAdminPlataforma({ papel: "operador", email: "dono@sysgc.com" }, env)).toBe(false);
-    expect(ehAdminPlataforma({ papel: "admin", email: "loja@loja.com" }, env)).toBe(false);
-    expect(ehAdminPlataforma({ papel: "admin", email: "dono@sysgc.com" }, {} as NodeJS.ProcessEnv)).toBe(false);
-    expect(ehAdminPlataforma(null, env)).toBe(false);
+    expect(emailAutorizadoPlataforma("dono@sysgc.com", env)).toBe(true);
+    expect(emailAutorizadoPlataforma(" DONO@sysgc.com ", env)).toBe(true);
+    expect(emailAutorizadoPlataforma("loja@loja.com", env)).toBe(false);
+    expect(emailAutorizadoPlataforma("dono@sysgc.com", {} as NodeJS.ProcessEnv)).toBe(false);
+    expect(emailAutorizadoPlataforma("dono@sysgc.com", { PLATAFORMA_ADMIN_EMAILS: "  ,  " } as unknown as NodeJS.ProcessEnv)).toBe(false);
+    expect(emailAutorizadoPlataforma("", env)).toBe(false);
+    expect(emailAutorizadoPlataforma(null, env)).toBe(false);
+    expect(emailAutorizadoPlataforma(undefined, env)).toBe(false);
   });
 });
 

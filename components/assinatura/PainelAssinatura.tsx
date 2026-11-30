@@ -3,7 +3,7 @@
 import { useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { BadgeCheck, CreditCard, ExternalLink, LifeBuoy, RefreshCw, Shield } from "lucide-react";
+import { BadgeCheck, CreditCard, ExternalLink, LifeBuoy, RefreshCw } from "lucide-react";
 import { Alert } from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -14,30 +14,39 @@ import type { PainelAssinatura as Painel } from "@/services/licenca/painel.servi
 import {
   atualizarSituacaoPagamentoAction,
   cancelarCheckoutAction,
-  contratarPlanoAction,
   marcarNotificacoesLidasAction,
-  renovarContratoAction,
+  regularizarRecorrenciaAction,
   retomarIntegracaoAction,
-  solicitarCancelamentoAction,
 } from "@/lib/licenca/actions";
 import { CONDICOES_CONTRATUAIS, dataBr, reais, ROTULO_ESTADO, ROTULO_SITUACAO_COBRANCA } from "./formatacao";
+import { ContratosAceitos } from "./ContratosAceitos";
+import { FluxoContrato } from "./FluxoContrato";
+import { ModalCancelamento } from "./ModalCancelamento";
+import { ModalRenovacao } from "./ModalRenovacao";
 
 interface Props {
   painel: Painel;
   ehAdmin: boolean;
-  ehPlataforma: boolean;
   /** Para onde o Asaas devolveu o navegador. Só escolhe a MENSAGEM: nunca confirma pagamento nem libera acesso. */
   retornoCheckout?: "sucesso" | "cancelado" | "expirado" | null;
 }
 
-export function PainelAssinatura({ painel, ehAdmin, ehPlataforma, retornoCheckout = null }: Props) {
+export function PainelAssinatura({ painel, ehAdmin, retornoCheckout = null }: Props) {
   const router = useRouter();
   const { mostrar } = useToast();
   const [pendente, iniciar] = useTransition();
   const [modal, setModal] = useState<null | "renovar" | "cancelar">(null);
-  const [aceite, setAceite] = useState(false);
   const [motivo, setMotivo] = useState("");
   const a = painel.assinatura;
+
+  /** Checkout hospedado para a NOVA recorrência do MESMO contrato. O navegador só recebe o link; nada é regularizado até o Asaas confirmar a cobrança. */
+  const regularizar = () =>
+    iniciar(async () => {
+      const r = await regularizarRecorrenciaAction();
+      if (!r.sucesso || !r.checkoutUrl) return mostrar("danger", r.erro ?? "Não foi possível iniciar a regularização.");
+      if (!r.checkoutUrl.startsWith("https://")) return mostrar("danger", "Link de pagamento inválido.");
+      window.location.assign(r.checkoutUrl);
+    });
 
   function executar(fn: () => Promise<{ sucesso: boolean; erro?: string }>, ok: string) {
     iniciar(async () => {
@@ -45,7 +54,6 @@ export function PainelAssinatura({ painel, ehAdmin, ehPlataforma, retornoCheckou
       if (r.sucesso) {
         mostrar("success", ok);
         setModal(null);
-        setAceite(false);
         setMotivo("");
         router.refresh();
       } else mostrar("danger", r.erro ?? "Não foi possível concluir.");
@@ -62,11 +70,6 @@ export function PainelAssinatura({ painel, ehAdmin, ehPlataforma, retornoCheckou
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Assinatura</h1>
           <p className="text-slate-500 text-sm">Plano, pagamentos e situação do acesso ao sistema</p>
         </div>
-        {ehPlataforma && (
-          <Link href="/assinatura/plataforma" className="inline-flex items-center gap-1.5 text-sm font-semibold text-brand-700">
-            <Shield className="w-4 h-4" /> Administração da plataforma
-          </Link>
-        )}
       </header>
 
       {!painel.licenciamentoAtivo && (
@@ -126,9 +129,34 @@ export function PainelAssinatura({ painel, ehAdmin, ehPlataforma, retornoCheckou
                 <p>{a.acesso === "LIBERADO" ? "Suspensão prevista para" : "Suspenso desde"}: <strong>{dataBr(a.suspensaoEm)}</strong></p>
               </div>
             )}
+            {a.recorrenciaInterrompida && (
+              <div data-testid="recorrencia-interrompida" className="rounded-xl bg-warning-50 p-3 text-sm text-slate-800 flex flex-col gap-1">
+                <p>
+                  <strong>A cobrança recorrente automática foi interrompida no Asaas</strong> em {dataBr(a.recorrenciaInterrompida.inicio)}. Seu contrato e as parcelas continuam valendo; nada foi cancelado nem quitado.
+                </p>
+                <p>
+                  Prazo para regularizar: até <strong>{dataBr(a.recorrenciaInterrompida.ultimoDia)}</strong> (7 dias corridos). {a.acesso === "LIBERADO" ? "O acesso será suspenso em" : "Acesso suspenso desde"}: <strong>{dataBr(a.recorrenciaInterrompida.suspensaoEm)}</strong>.
+                </p>
+                <p>Pague a parcela em aberto pelo link da fatura; se não houver fatura ou o cartão foi cancelado, recusado ou expirou, fale com o suporte para reativar a cobrança com um cartão válido.</p>
+                {ehAdmin && (
+                  <div>
+                    <Button variante="primary" tamanho="md" disabled={pendente} onClick={regularizar} data-testid="regularizar-recorrencia">Regularizar com cartão no Asaas</Button>
+                    <p className="mt-1 text-xs text-slate-600">Abre a página segura do Asaas para cadastrar o cartão da nova cobrança recorrente do mesmo contrato. Não cria outro contrato nem novas parcelas, e o acesso só volta quando o Asaas confirmar o pagamento.</p>
+                  </div>
+                )}
+              </div>
+            )}
             {a.cancelamentoSolicitado && (
-              <Alert variante="info">
-                {a.cancelamentoEfetivoEm ? `Cancelamento confirmado: o acesso segue até ${dataBr(a.cancelamentoEfetivoEm)}.` : "Pedido de cancelamento recebido e em análise. O acesso continua normal."}
+              <Alert variante="info" titulo={a.cancelamentoEfetivoEm ? "Cancelamento confirmado" : "Pedido de cancelamento em análise"} data-testid="pedido-cancelamento">
+                {a.cancelamentoEfetivoEm
+                  ? `O acesso segue até ${dataBr(a.cancelamentoEfetivoEm)}.`
+                  : "Recebemos o pedido e a SYSGC vai analisá-lo. Seu acesso e as cobranças das mensalidades continuam normais até a decisão."}
+                {a.cancelamento?.tipo === "RESCISAO_ANTECIPADA" && (
+                  <span className="block mt-1">
+                    Cancelamento antecipado: multa calculada de <strong>{reais(a.cancelamento.multaCentavos)}</strong> (20% do saldo das mensalidades restantes do compromisso inicial). Ela não é cobrada automaticamente: a SYSGC a trata à parte.
+                  </span>
+                )}
+                {a.cancelamento?.tipo === "ARREPENDIMENTO" && <span className="block mt-1">Direito de arrependimento: sem multa.</span>}
               </Alert>
             )}
             {a.integracaoPendente && (
@@ -236,22 +264,27 @@ export function PainelAssinatura({ painel, ehAdmin, ehPlataforma, retornoCheckou
           </Card>
 
           {ehAdmin && !a.cancelamentoSolicitado && !["CANCELADA", "ENCERRADA"].includes(a.estado) && (
-            <div data-testid="area-cancelamento">
-              {a.podeCancelar ? (
+            <div data-testid="area-cancelamento" className="flex flex-col gap-1">
+              {a.podeCancelar && (
                 <Button variante="ghost" tamanho="sm" onClick={() => setModal("cancelar")}>
-                  {a.recorrente ? "Cancelar recorrência" : "Cancelar assinatura"}
+                  {a.rescisaoAntecipada ? "Cancelar antes do fim do compromisso" : a.recorrente ? "Cancelar recorrência" : "Cancelar assinatura"}
                 </Button>
-              ) : (
-                <p className="text-sm text-slate-500">
-                  O prazo mínimo de 12 meses vai até {dataBr(a.prazoMinimoAte)}. O cancelamento da recorrência fica disponível a partir dessa data.
-                </p>
               )}
+              {a.rescisaoAntecipada ? (
+                <p className="text-sm text-slate-500">
+                  O compromisso inicial de 12 meses vai até {dataBr(a.prazoMinimoAte)}. Cancelar antes é rescisão antecipada: multa de 20% sobre as mensalidades restantes, mostrada antes de você confirmar e nunca cobrada automaticamente.{a.arrependimentoAte ? ` Você ainda pode exercer o direito de arrependimento (sem multa) até ${dataBr(a.arrependimentoAte)}.` : ""}
+                </p>
+              ) : a.recorrente ? (
+                <p className="text-sm text-slate-500">O compromisso inicial de 12 meses terminou em {dataBr(a.prazoMinimoAte)}: você pode cancelar a recorrência sem multa.</p>
+              ) : null}
             </div>
           )}
         </>
       ) : (
-        !painel.checkout && <Contratar painel={painel} ehAdmin={ehAdmin} />
+        !painel.checkout && <FluxoContrato painel={painel} ehAdmin={ehAdmin} />
       )}
+
+      {ehAdmin && <ContratosAceitos contratos={painel.contratosAceitos} />}
 
       {painel.notificacoes.length > 0 && (
         <Card className="flex flex-col gap-3">
@@ -290,40 +323,24 @@ export function PainelAssinatura({ painel, ehAdmin, ehPlataforma, retornoCheckou
         <LifeBuoy className="w-4 h-4" /> Dúvidas sobre cobrança? <Link href="/suporte" className="font-semibold text-brand-700">Suporte e contato</Link>
       </p>
 
-      <Modal
+      <ModalRenovacao
         aberto={modal === "renovar"}
-        titulo="Renovar por mais 12 meses"
         onFechar={() => setModal(null)}
-        rodape={
-          <>
-            <Button variante="secondary" tamanho="sm" onClick={() => setModal(null)}>Voltar</Button>
-            <Button tamanho="sm" disabled={!aceite || pendente} onClick={() => executar(() => renovarContratoAction(aceite), "Renovação registrada.")}>Confirmar renovação</Button>
-          </>
-        }
-      >
-        <p className="text-sm text-slate-600 mb-3">Um novo contrato de 12 mensalidades começa quando o atual terminar. Você pode pagar a primeira mensalidade logo depois de confirmar.</p>
-        <label className="flex items-start gap-2 text-sm">
-          <input type="checkbox" checked={aceite} onChange={(e) => setAceite(e.target.checked)} className="mt-1" />
-          <span>Aceito renovar por mais 12 meses nas condições contratuais acima.</span>
-        </label>
-      </Modal>
+        onRenovado={() => {
+          setModal(null);
+          router.refresh();
+        }}
+      />
 
-      <Modal
+      <ModalCancelamento
         aberto={modal === "cancelar"}
-        titulo="Cancelar assinatura"
+        recorrente={Boolean(a?.recorrente)}
         onFechar={() => setModal(null)}
-        rodape={
-          <>
-            <Button variante="secondary" tamanho="sm" onClick={() => setModal(null)}>Manter assinatura</Button>
-            <Button variante="danger" tamanho="sm" disabled={motivo.trim().length < 3 || pendente} onClick={() => executar(() => solicitarCancelamentoAction(motivo), "Pedido registrado.")}>Cancelar assinatura</Button>
-          </>
-        }
-      >
-        <p className="text-sm text-slate-600 mb-3">
-          {a?.tipo === "ANUAL" ? "Por ser um contrato anual fechado, o pedido é registrado e analisado conforme as condições contratuais. O acesso continua normal enquanto isso." : "As cobranças futuras serão interrompidas. Contratos, parcelas, pagamentos e histórico são preservados, e o acesso segue até o fim do período já pago."}
-        </p>
-        <Input rotulo="Motivo do cancelamento" value={motivo} onChange={(e) => setMotivo(e.target.value)} maxLength={300} />
-      </Modal>
+        onConcluido={() => {
+          setModal(null);
+          router.refresh();
+        }}
+      />
     </main>
   );
 }
@@ -343,65 +360,5 @@ function Progresso({ pagas, total }: { pagas: number; total: number }) {
     <div className="mt-2 h-1.5 rounded-full bg-slate-100" role="progressbar" aria-valuemin={0} aria-valuemax={total} aria-valuenow={pagas} aria-label="Mensalidades pagas">
       <div className="h-full rounded-full bg-brand-600" style={{ width: `${Math.min((pagas / total) * 100, 100)}%` }} />
     </div>
-  );
-}
-
-function Contratar({ painel, ehAdmin }: { painel: Painel; ehAdmin: boolean }) {
-  const router = useRouter();
-  const { mostrar } = useToast();
-  const [pendente, iniciar] = useTransition();
-  const [plano, setPlano] = useState<"ANUAL" | "MENSAL" | null>(null);
-  const [nome, setNome] = useState(painel.organizacao?.nome ?? "");
-  const [documento, setDocumento] = useState("");
-  const [email, setEmail] = useState("");
-  const [aceite, setAceite] = useState(false);
-
-  function enviar() {
-    if (!plano) return;
-    iniciar(async () => {
-      const r = await contratarPlanoAction({ planoCodigo: plano, nome, documento, email: email || undefined, aceiteCondicoes: aceite });
-      if (!r.sucesso || !r.checkoutUrl) return mostrar("danger", r.erro ?? "Não foi possível iniciar a contratação.");
-      // Vai para o Checkout HOSPEDADO do Asaas: o cartão é digitado lá, nunca aqui.
-      if (!r.checkoutUrl.startsWith("https://")) return mostrar("danger", "Link de pagamento inválido.");
-      window.location.assign(r.checkoutUrl);
-    });
-  }
-
-  return (
-    <Card className="flex flex-col gap-4">
-      <h2 className="text-sm font-semibold text-slate-700">Escolha seu plano</h2>
-      <div className="grid gap-3 sm:grid-cols-2">
-        {painel.planos.map((p) => (
-          <button
-            key={p.codigo}
-            type="button"
-            disabled={!p.disponivel || !ehAdmin}
-            aria-pressed={plano === p.codigo}
-            onClick={() => setPlano(p.codigo)}
-            className={`text-left rounded-2xl border p-4 transition-colors disabled:opacity-60 ${plano === p.codigo ? "border-brand-700 ring-2 ring-brand-200 bg-sky-50" : "border-slate-200 bg-white hover:border-brand-600"}`}
-          >
-            <p className="font-semibold text-slate-900">{p.nome}</p>
-            <p className="text-sm text-slate-500">{p.descricao}</p>
-            <p className="mt-2 text-lg font-bold tabular-nums">{p.valorCentavos === null ? "Valor a definir" : `${reais(p.valorCentavos)} / mês`}</p>
-            {p.valorCentavos === null && <p className="text-xs text-warning-700">Indisponível até o valor ser definido. Fale com o suporte.</p>}
-          </button>
-        ))}
-      </div>
-      {plano && ehAdmin && (
-        <div className="flex flex-col gap-3">
-          <Input rotulo="Nome ou razão social" value={nome} onChange={(e) => setNome(e.target.value)} />
-          <Input rotulo="CPF ou CNPJ" value={documento} onChange={(e) => setDocumento(e.target.value)} inputMode="numeric" />
-          <Input rotulo="E-mail para cobrança (opcional)" type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
-          <label className="flex items-start gap-2 text-sm">
-            <input type="checkbox" checked={aceite} onChange={(e) => setAceite(e.target.checked)} className="mt-1" />
-            <span>Li e aceito as condições contratuais (abaixo, em “Condições contratuais”).</span>
-          </label>
-          <Button disabled={!aceite || pendente || nome.trim().length < 2 || documento.replace(/\D/g, "").length < 11} carregando={pendente} onClick={enviar}>
-            Ir para o pagamento seguro (Asaas)
-          </Button>
-          <p className="text-xs text-slate-500">Você será levado ao ambiente de pagamento do Asaas, onde digita os dados do cartão. Nós não vemos nem guardamos o número do cartão.</p>
-        </div>
-      )}
-    </Card>
   );
 }

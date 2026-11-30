@@ -17,6 +17,7 @@ import { estadoDaLicenca } from "@/lib/licenca/guarda";
 import { AvisoLicenca } from "@/components/assinatura/AvisoLicenca";
 import { SincronizaLicencaLocal } from "@/components/assinatura/SincronizaLicencaLocal";
 import { rotaPublica } from "@/lib/auth/constantes";
+import { rotaDaPlataforma } from "@/lib/plataforma/constantes";
 import "./globals.css";
 
 const manrope = Manrope({ subsets: ["latin"], variable: "--font-manrope" });
@@ -66,9 +67,23 @@ export const viewport: Viewport = {
 };
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
-  const sessao = await obterSessaoAtual();
   const cabecalhos = await headers();
   const caminho = cabecalhos.get("x-pathname") ?? "/";
+
+  // Área da PLATAFORMA (SYSGC): não é o sistema de nenhuma conveniência. Nada do layout operacional é montado aqui —
+  // nem a sessão da loja, nem o AppShell/Sidebar, a sincronização do PDV, o aviso de licença ou os botões de PWA — e
+  // nenhum dado do cliente é consultado. A autorização da área é feita por app/plataforma (guardas próprios).
+  if (rotaDaPlataforma(caminho.split("?")[0])) {
+    return (
+      <html lang="pt-BR" className={manrope.variable} suppressHydrationWarning>
+        <body className="bg-slate-50 text-slate-900 font-sans" suppressHydrationWarning>
+          {children}
+        </body>
+      </html>
+    );
+  }
+
+  const sessao = await obterSessaoAtual();
   // Cópia "neutra" (pedida só pelo service worker para guardar no cache offline): o HTML não leva
   // nenhum dado da pessoa logada (nome, e-mail, papel, id, validade da sessão). A interface os obtém
   // no aparelho (SessaoProvider) a partir do marcador local, que o logout apaga.

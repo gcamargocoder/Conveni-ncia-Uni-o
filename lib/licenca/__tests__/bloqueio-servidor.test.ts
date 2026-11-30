@@ -91,28 +91,33 @@ const rel = (a: string) => path.relative(RAIZ, a).replace(/\\/g, "/");
 const actions = [...listar(path.join(RAIZ, "lib")), ...listar(path.join(RAIZ, "app"))].filter((f) => /^\s*["']use server["']/.test(fs.readFileSync(f, "utf8")));
 
 describe("nenhuma Server Action escapa do bloqueio", () => {
-  it("só licenca/actions.ts e licenca/admin-actions.ts usam licenca: 'isento'", () => {
+  it("só licenca/actions.ts e licenca/contrato-actions.ts (tela Assinatura do cliente) usam licenca: 'isento'; a administração da plataforma não depende de licença nenhuma", () => {
     const usam = actions.filter((f) => fs.readFileSync(f, "utf8").includes('licenca: "isento"')).map(rel).sort();
-    expect(usam).toEqual(["lib/licenca/actions.ts", "lib/licenca/admin-actions.ts"]);
+    expect(usam).toEqual(["lib/licenca/actions.ts", "lib/licenca/contrato-actions.ts"]);
+    const plataforma = actions.filter((f) => rel(f).startsWith("lib/plataforma/"));
+    expect(plataforma.length).toBeGreaterThan(0);
+    for (const f of plataforma) expect(fs.readFileSync(f, "utf8"), rel(f)).not.toMatch(/licenca:\s*"/);
   });
   it("toda ação isenta da licença é da tela Assinatura (nada de PDV, caixa, estoque, vendas)", () => {
-    for (const f of ["lib/licenca/actions.ts", "lib/licenca/admin-actions.ts"]) {
+    for (const f of ["lib/licenca/actions.ts", "lib/licenca/contrato-actions.ts", "lib/plataforma/assinaturas-actions.ts", "lib/plataforma/contratos-actions.ts"]) {
       const fonte = fs.readFileSync(path.join(RAIZ, f), "utf8");
       expect(fonte).not.toMatch(/from "@\/services\/(vendas|caixa|estoque|produtos)/);
       expect(fonte).not.toMatch(/registrarVenda|lancarVendaNoCaixa|movimentacaoEstoque/);
     }
   });
-  it("as ações administrativas da plataforma checam o administrador da plataforma antes de qualquer dado", () => {
-    const fonte = fs.readFileSync(path.join(RAIZ, "lib/licenca/admin-actions.ts"), "utf8");
+  it("as ações administrativas da plataforma checam a sessão da PLATAFORMA antes de qualquer dado", () => {
+    const fonte = fs.readFileSync(path.join(RAIZ, "lib/plataforma/assinaturas-actions.ts"), "utf8");
     const corpos = fonte.split(/export async function (\w+)/).slice(1);
+    expect(corpos.length).toBeGreaterThanOrEqual(16); // 8 ações
     for (let i = 0; i < corpos.length; i += 2) {
       const corpo = corpos[i + 1];
-      expect(corpo, corpos[i]).toMatch(/ehAdminPlataforma\(acesso\.sessao\.usuario\)/);
-      expect(corpo.indexOf("ehAdminPlataforma("), corpos[i]).toBeLessThan(corpo.indexOf("try {"));
+      expect(corpo, corpos[i]).toContain("verificarAcessoPlataforma()");
+      expect(corpo, corpos[i]).not.toMatch(/verificarAcesso\(/); // nada do guarda operacional
+      expect(corpo.indexOf("verificarAcessoPlataforma("), corpos[i]).toBeLessThan(corpo.indexOf("try {"));
     }
   });
   it("as ações públicas (login/logout/recuperação) são exatamente as já conhecidas: nenhuma nova entrada sem guard", () => {
-    const semGuard = actions.filter((f) => !/verificarAcesso\(/.test(fs.readFileSync(f, "utf8"))).map(rel);
+    const semGuard = actions.filter((f) => !/verificarAcesso(Plataforma)?\(/.test(fs.readFileSync(f, "utf8"))).map(rel);
     for (const f of semGuard) expect(f).toMatch(/^lib\/auth\/(ativacao|sessao)-actions\.ts$/);
   });
 });

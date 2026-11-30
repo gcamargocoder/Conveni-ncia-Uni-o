@@ -81,6 +81,7 @@ Isso é proposital: cada próxima etapa vai plugar um módulo de cada vez.
 3. `npm install` (gera o Prisma Client) e `npm run db:migrate` (aplica `prisma/migrations`)
 4. `npm run admin:criar -- --email voce@empresa.com --nome "Seu Nome"` (cria o primeiro administrador; não há cadastro público nem senha padrão)
 5. `npm run dev` e entre em `/login`
+   - Painel da plataforma (SYSGC): defina `PLATAFORMA_ADMIN_EMAILS` e rode `npm run plataforma:criar -- --email admin@sysgc.com.br --nome "Seu Nome"` num terminal interativo (a senha, com no mínimo 14 caracteres, é digitada em prompt oculto); entre em `/plataforma/login`. É uma identidade independente das lojas — ver `AUTENTICACAO.md`.
 6. `npm run test` roda a suíte de testes automatizados (`npm run test:integracao` roda os testes de autenticação contra um PostgreSQL de teste)
 
 ## Offline First — Fase 2: catálogo local-first

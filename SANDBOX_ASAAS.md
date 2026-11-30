@@ -11,8 +11,22 @@
 | `ASAAS_AMBIENTE` | não (padrão `sandbox`) | `production` só com valor explícito. **Não usar nesta etapa.** |
 | `ASAAS_API_KEY` | sim | Chave **de Sandbox** (começa com `$aact_hmlg_`). A chave de produção (`$aact_prod_`) com ambiente sandbox — e o inverso — é **recusada pelo código** (integração desliga; a chave nunca vai a log). Sob testes (Vitest / `NODE_ENV=test`) `production` também é recusado. |
 | `ASAAS_WEBHOOK_TOKEN` | sim, para receber webhooks | 32 a 255 caracteres, sem espaços, **diferente da chave da API** (regras do Asaas; o código recusa token inválido ⇒ webhook responde 503). Gere um valor aleatório (ex.: `openssl rand -base64 36`). O mesmo valor vai no `authToken` do webhook cadastrado no Asaas. |
-| `PLATAFORMA_ADMIN_EMAILS` | sim, para usar `/assinatura/plataforma` | e-mail(s) do dono do SaaS (papel `admin`). |
+| `PLATAFORMA_ADMIN_EMAILS` | sim, para usar `/plataforma` | e-mail(s) do administrador da plataforma SYSGC. **Precisa ser um e-mail diferente do de qualquer usuário de loja**: o painel tem identidade própria (`npm run plataforma:criar`, ver `AUTENTICACAO.md`). |
 | `LICENCIAMENTO_ATIVO` | **não ligar** | Sem ele o módulo mostra as telas e **nunca bloqueia**. Os testes no Sandbox não precisam do bloqueio ligado para validar cobrança/webhook; para validar a suspensão, use um banco local descartável. |
+
+### Como escrever `ASAAS_API_KEY` (escape do `$`)
+
+A chave do Asaas começa com `$`, e o Next.js trata `$NOME` como referência a outra variável. Por isso, **no `.env.local`**, escreva a barra invertida antes do `$`:
+
+```
+ASAAS_API_KEY=\$aact_hmlg_SUA_CHAVE
+```
+
+- O Next.js (`@next/env`) remove a barra ao carregar e entrega `$aact_hmlg_SUA_CHAVE` à aplicação.
+- **Sem a barra**, a expansão de variáveis lê `$aact_hmlg_...` como uma variável inexistente e a chave chega **vazia** (a integração fica desligada). Aspas simples não evitam isso.
+- Com a barra, aspas duplas também funcionam (`"\$aact_hmlg_..."`).
+- **Railway e painéis que injetam a variável direto no ambiente** (sem passar pelo `.env.local`) não expandem nem removem nada: informe o valor **sem** a barra, como `$aact_prod_SUA_CHAVE`.
+- Scripts que leiam o `.env.local` com `dotenv` puro (fora do Next.js) enxergariam a barra como parte do valor; hoje o projeto não faz isso.
 
 Conta Sandbox: criar em `sandbox.asaas.com` (independente da conta de produção) e gerar a chave de API **dentro do Sandbox**.
 O passo a passo da chave está em `docs.asaas.com/docs/chaves-de-api` (página não lida nesta auditoria).
@@ -72,7 +86,7 @@ Pré-requisitos da seção 1 + `APP_URL` = URL pública do túnel (para o retorn
 
 | # | Passo | Resultado esperado |
 |---|---|---|
-| C1 | Contratar o Plano B pela tela | redireciona a `sandbox.asaas.com`; **sem** contrato/parcela local ainda; tela mostra "contratação em andamento" |
+| C1 | Contratar o Plano B pela tela: escolher o plano, informar os dados, **ler o contrato integral**, marcar a caixa de aceite e confirmar | o aceite é gravado antes; só então redireciona a `sandbox.asaas.com`; **sem** contrato/parcela local ainda; tela mostra "contratação em andamento"; o contrato aceito aparece em "Contratos aceitos" (PDF) |
 | C2 | Pagar com o cartão de teste de **aprovação** da documentação | eventos `CHECKOUT_PAID` → `SUBSCRIPTION_CREATED` → `PAYMENT_CONFIRMED`; contrato criado; parcela 1 `CONFIRMADA` |
 | C3 | Repetir com o Plano A e conferir **quantas cobranças o Asaas gera** (`GET /v3/subscriptions/{id}/payments`; "gerar carnê" antecipa as futuras) | **exatamente 12**, a última vencendo no `endDate` (28 fev/29 fev em bissexto). **Se vier 11, 13 ou outra conta, a regra do `endDate` NÃO está validada** |
 | C4 | Contratar nos dias 28, 29, 30 e 31 (ou ajustar o `nextDueDate` de teste) | datas do Asaas × calendário interno; divergência registrada em `VENCIMENTO_AJUSTADO_PELO_ASAAS` |
@@ -150,3 +164,68 @@ O Asaas precisa de uma URL pública para entregar os eventos. Procedimento propo
 Webhook sem token ou com token inválido recusado (401/503) · token do webhook inválido (curto, com espaço, igual à chave) · chave de produção em sandbox (e o inverso) recusada ·
 produção recusada sob testes · idempotência de eventos · eventos fora de ordem · recusa não quita · pagamento só com status de pago e valor esperado · conciliação ·
 Plano A (12 cobranças) e Plano B · cortesia e suspensão após 7 dias. O Asaas é sempre simulado (`FakeAsaas`): nenhuma chamada de rede e nenhuma cobrança.
+
+## 7. Resultado da primeira validação autenticada no Sandbox (2026-11-29)
+
+Executada contra `api-sandbox.asaas.com` com cliente e cartão de teste fictícios (nenhum dado real; objetos de teste removidos ao fim). **Plano A NÃO está aprovado** (ver "Não comprovado").
+
+**Comprovado**
+- Conexão, `access_token` e `User-Agent` aceitos (`GET /customers` → 200). Chave de Sandbox; domínio Sandbox.
+- `POST /v3/checkouts` (cartão, `RECURRENT`) cria o Checkout (status `ACTIVE`, link `sandbox.asaas.com/.../checkoutSession/show/{id}`). `subscription.endDate` é aceito e devolvido (Plano A) e omitido (Plano B). As datas voltam como `...T03:00:00Z` (meia-noite de Brasília).
+- Antes do pagamento o Checkout **não** tem assinatura (`customer: null`): nada é liberado só por criá-lo.
+- `POST /v3/subscriptions` (cartão de teste): a 1ª cobrança é processada na hora e fica `CONFIRMED` no próprio dia; o `nextDueDate` passa ao mês seguinte.
+- `endDate` **inclusivo para a cobrança que vence nele**: com `endDate` = 1º vencimento (hoje) a cobrança do dia foi gerada. `endDate` no passado → 400 `invalid_endDate`.
+- Sem `endDate` (Plano B) a assinatura segue `ACTIVE` com próximo vencimento mensal.
+
+**Achados que exigem decisão (o código ainda não os trata)**
+1. `callback.successUrl/cancelUrl/expiredUrl` com `http://localhost` são **recusadas** ("campo inválido"): o Checkout exige URL pública (túnel/domínio) mesmo no Sandbox.
+2. `customerData` exige também `phone`, `address`, `addressNumber`, `postalCode` e `province` (400 sem eles). Hoje enviamos só nome, CPF/CNPJ e e-mail: a contratação real falharia. Decidir como coletar esses dados (no aceite do contrato) antes de produção.
+
+**Não comprovado**
+- Que o Asaas **não gera a 13ª cobrança** no Plano A: o Sandbox não avança o relógio e a assinatura com `endDate` anterior ao próximo vencimento continua `ACTIVE` (`nextDueDate` > `endDate`); o corte só é decidido na geração da cobrança seguinte. Nada comprova hoje o encerramento após a 12ª.
+- Webhooks reais, recusa de cartão, dias 29–31 em fevereiro, eventos fora de ordem (sem túnel público instalado).
+
+## 8. Proteções do Plano A, dados de cobrança e regularização (implementado localmente em 2026-11-29)
+
+**Implementado (só no repositório local; nada publicado, nenhuma migration em produção):** proteção do limite de 12 cobranças (consulta → `PUT maxPayments` → reconsulta, com estado `limite_asaas_status`), coleta e validação dos dados de cobrança (telefone e endereço, com consulta de CEP), `customerData` completo no Checkout, prazo de 7 dias corridos para recorrência interrompida (`SUBSCRIPTION_DELETED`/`INACTIVATED`), avisos diários idempotentes, suspensão automática e rotina diária (`npm run licenca:rotina`). Detalhes em `LICENCIAMENTO.md`.
+
+| Item | Situação |
+|---|---|
+| `GET` da assinatura devolve `maxPayments` ausente quando criada só com `endDate` | **Comprovado no Sandbox** |
+| `PUT {maxPayments: 12}` persiste (o `GET` seguinte devolve 12; `endDate` intacto) | **Comprovado no Sandbox** |
+| `maxPayments` e `endDate` são o mesmo limite para o Asaas (um deriva o outro) | **Comprovado no Sandbox** |
+| `GET` depois de `DELETE`: 200 com `deleted: true` e `status: INACTIVE` | **Comprovado no Sandbox** |
+| Checkout aceita `subscription.maxPayments` | **Não** (200, mas ignorado) — comprovado |
+| Checkout exige `phone`, `address`, `addressNumber`, `postalCode`, `province` em `customerData` | **Comprovado** (400 sem eles); `city`/UF não são enviados (derivados do CEP) |
+| Sequência consulta → `PUT` → reconsulta, falhas, concorrência, idempotência | **Só testes automatizados** (Asaas simulado) |
+| Prazo de 7 dias, avisos diários, suspensão, regularização por pagamento, rotina | **Só testes automatizados** |
+| Valor `"S/N"` em `addressNumber` aceito pelo Asaas | **Comprovado** (Checkout pago com S/N; ver seção 9) |
+| Pagamento pela página hospedada do Checkout | **Comprovado** (2 Checkouts pagos; ver seção 9). Evento `CHECKOUT_PAID` por webhook e recusa real de cartão: **não comprovados** |
+| **O Asaas não gera a 13ª cobrança do Plano A** | **NÃO COMPROVADO** |
+
+**Por que a 13ª cobrança ainda exige validação futura:** o Sandbox não avança o relógio e uma assinatura com `endDate`/`maxPayments` atingidos continua `ACTIVE` até o Asaas avaliar o próximo vencimento. O que existe (limite no Asaas, trigger no banco que impede a 13ª parcela, conciliação que cancela excedente) **reduz o risco**, mas só a conciliação age depois que uma cobrança extra já existe. Para provar de verdade é preciso um teste controlado (assinatura real de valor mínimo, dados fictícios, com acompanhamento até depois do 12º vencimento, ou confirmação por escrito do Asaas de como `endDate`/`maxPayments` se comportam no Checkout recorrente).
+
+### Atualização de cartão e regularização (atualizado em 2026-11-29)
+
+- Fluxo de regularização: pagar a parcela em aberto pelo link da fatura, **ou** o **Checkout de regularização** (nova recorrência ligada ao mesmo contrato; ver `LICENCIAMENTO.md`), **ou** o suporte. O sistema **não** troca cartão por API.
+- Troca de cartão por API (`updateCreditCard`) continua **não implementada**: o cartão passaria pelo nosso servidor e a documentação diverge sobre o endpoint.
+
+## 9. Checkouts pagos no Sandbox e o vínculo com o contrato (2026-11-29)
+
+Dois Checkouts hospedados recorrentes (R$ 5,00, mensal, 1º vencimento hoje, `endDate` +2 meses) foram **pagos no navegador** e consultados pela API (sem webhook: a consulta direta **não prova entrega de webhook**).
+
+| Fato | Resultado |
+|---|---|
+| Assinatura criada pelo Checkout (ACTIVE) e 1ª cobrança `CONFIRMED` | **COMPROVADO** |
+| `checkoutSession` na assinatura **e** na cobrança, igual ao id do Checkout | **COMPROVADO** (é o vínculo usado pelo sistema) |
+| `externalReference` do Checkout na assinatura e na cobrança | **FALHOU** (nulo): nunca é requisito |
+| `customerData` com CPF repetido | **Cria cliente NOVO** (comprovado): por isso o sistema usa `customer` para reaproveitar |
+| `S/N` em `addressNumber` na página hospedada | **COMPROVADO** (aceito e gravado no cliente) |
+| `endDate` pedido = `endDate` devolvido | **COMPROVADO** |
+| `maxPayments` no GET da assinatura criada pelo Checkout | **Não é devolvido**: não se declara limite confirmado por esse campo (estado `ENDDATE_CONFIRMADO`) |
+| `customer` (id) no Checkout | Aceito **só** com cadastro completo (telefone, endereço, número, CEP, bairro); exclusivo com `customerData` |
+| `GET /customers?cpfCnpj=` e `GET /customers/{id}` | **COMPROVADO** (somente leitura) |
+| Assinatura removida (`deleted`) não pode ser reativada; `INACTIVE` pode (`PUT status ACTIVE`) | **COMPROVADO** |
+| `nextDueDate` no passado | **Recusado (400)** na assinatura, no PUT e no Checkout |
+| Entrega real de webhook de um Checkout pago (`CHECKOUT_PAID`) e ordem dos eventos | **NÃO COMPROVADO** (o teste com webhook foi interrompido) |
+| 13ª cobrança do Plano A | **NÃO COMPROVADO** |

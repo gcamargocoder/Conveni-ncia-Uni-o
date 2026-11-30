@@ -27,11 +27,16 @@ import { prisma } from "@/services/prisma/client";
 import { autenticar } from "@/services/auth/auth.service";
 import { criarUsuarioDeTeste } from "../../auth/__tests__/fixtures-usuarios";
 import { COOKIE_SESSAO } from "@/lib/auth/constantes";
-import { AsaasErro, corpoDoCheckout, type AsaasApi, type AssinaturaAsaasDetalhe, type EntradaAssinatura, type EntradaCheckout, type PagamentoAsaasApi } from "../asaas.client";
+import { COOKIE_PLATAFORMA } from "@/lib/plataforma/constantes";
+import { autenticarPlataforma } from "@/services/plataforma/auth.service";
+import { gerarHashSenha } from "@/lib/auth/senha";
+import { AsaasErro, corpoDoCheckout, type AsaasApi, type AssinaturaAsaasDetalhe, type EntradaAssinatura, type EntradaCheckout, type PagamentoAsaasApi, type ClienteAsaasDetalhe } from "../asaas.client";
 import { cancelarCheckoutDoCliente, iniciarCheckout } from "../checkout.service";
-import { contratarPlano, integrarContrato, renovarContrato, solicitarCancelamento, aprovarCancelamento, LicencaErro } from "../contratacao.service";
+import { contratarPlano, demonstrarCancelamento, integrarContrato, renovarContrato, solicitarCancelamento, aprovarCancelamento, LicencaErro } from "../contratacao.service";
 import { receberWebhook, reprocessarEventosComErro } from "../webhook.service";
 import { avaliarOrganizacao } from "../avaliacao.service";
+import { montarPreviaContratacao, montarPreviaRenovacao, registrarAceite } from "../aceite.service";
+import { COBRANCA_TESTE } from "./dados-cobranca-teste";
 import { conciliarAssinatura } from "../conciliacao.service";
 import { aplicarOverrideManual, concederCortesia, definirPlano, listarAssinaturasPlataforma, reprocessarEvento, removerOverrideManual } from "../admin.service";
 import { persistirAvaliacao } from "../nucleo";
@@ -43,7 +48,7 @@ import { finalizarVendaAction } from "@/lib/vendas/actions";
 import { criarProdutoAction } from "@/lib/produtos/actions";
 import { listarCaixasAction } from "@/lib/caixa/actions";
 import { obterPainelAssinaturaAction, contratarPlanoAction, marcarNotificacoesLidasAction, solicitarCancelamentoAction } from "@/lib/licenca/actions";
-import { definirPlanoAction, aplicarOverrideAction, concederCortesiaAction, listarPlataformaAction } from "@/lib/licenca/admin-actions";
+import { definirPlanoAction, aplicarOverrideAction, concederCortesiaAction, listarPlataformaAction } from "@/lib/plataforma/assinaturas-actions";
 import { logoutAction, verificarSessaoAction } from "@/lib/auth/sessao-actions";
 
 const SENHA = "Cafe-com-Leite-42";
@@ -58,6 +63,16 @@ const hoje = (dia: string) => vi.setSystemTime(noon(dia));
 
 // --------------------------------------------------------------------------- Asaas simulado
 class FakeAsaas implements AsaasApi {
+  /** Cadastros de clientes que "já existem" no Asaas simulado (consulta por documento e por id; nunca altera). */
+  clientesNoAsaas: ClienteAsaasDetalhe[] = [];
+  async buscarClientesPorDocumento(doc: string) {
+    return this.clientesNoAsaas.filter((c) => c.cpfCnpj === doc);
+  }
+  async obterCliente(id: string) {
+    const c = this.clientesNoAsaas.find((x) => x.id === id);
+    if (!c) throw new AsaasErro("cliente não encontrado", 404, false);
+    return c;
+  }
   falha: AsaasErro | null = null;
   clientes = 0;
   assinaturas = new Map<string, { entrada: EntradaAssinatura; cancelada: boolean }>();
@@ -79,6 +94,18 @@ class FakeAsaas implements AsaasApi {
     const c = this.checkouts.find((x) => x.id === id);
     if (!c) throw new AsaasErro("não encontrado", 404, false);
     c.cancelado = true;
+  }
+  /** Quando true o PUT é aceito (200) mas NÃO altera o que o Asaas guarda (simula limite que não "pega"). */
+  ignorarPut = false;
+  puts: { id: string; maxPayments: number }[] = [];
+  async atualizarAssinatura(id: string, dados: { maxPayments: number }) {
+    if (this.falha) throw this.falha;
+    this.puts.push({ id, maxPayments: dados.maxPayments });
+    const d = this.detalhes.get(id);
+    if (!d) throw new AsaasErro("assinatura não encontrada", 404, false);
+    const novo = { ...d, maxPayments: this.ignorarPut ? d.maxPayments : dados.maxPayments };
+    this.detalhes.set(id, novo);
+    return novo;
   }
   async obterAssinatura(id: string) {
     if (this.falha) throw this.falha;
@@ -116,9 +143,17 @@ const transitorio = () => new AsaasErro("Falha de comunicação com o Asaas.", n
 // --------------------------------------------------------------------------- fixtures
 const ids = { org: "", usuarioAdmin: "", operador: "" };
 
+/** Quem trata cancelamentos é o administrador da PLATAFORMA (tabela própria); o banco exige essa identidade nas multas. */
+async function adminDaPlataforma(): Promise<string> {
+  const e = await prisma.administradorPlataforma.findFirst({ select: { id: true } });
+  if (e) return e.id;
+  return (await prisma.administradorPlataforma.create({ data: { nome: "Dono SYSGC", email: "dono@sysgc.com", senha_hash: "x".repeat(20), senha_alterada_em: new Date() } })).id;
+}
+
+
 async function limpar() {
   await prisma.$executeRawUnsafe(
-    'TRUNCATE TABLE "licenca_notificacoes", "licenca_historico", "eventos_asaas", "cobrancas", "contratos", "assinaturas", "organizacoes", "planos", "auditoria_caixa", "movimentos_caixa", "caixa_conflitos", "caixas", "vendas_revisao", "recebimentos", "contas_receber", "movimentacoes_estoque", "itens_venda", "vendas", "produtos", "categorias", "funcionarios", "clientes", "sessoes", "tokens_recuperacao", "limites_tentativa", "usuarios", "tentativas_pin" RESTART IDENTITY CASCADE'
+    'TRUNCATE TABLE "auditoria_plataforma", "sessoes_plataforma", "administradores_plataforma", "licenca_notificacoes", "licenca_historico", "eventos_asaas", "cobrancas", "contratos", "assinaturas", "organizacoes", "planos", "auditoria_caixa", "movimentos_caixa", "caixa_conflitos", "caixas", "vendas_revisao", "recebimentos", "contas_receber", "movimentacoes_estoque", "itens_venda", "vendas", "produtos", "categorias", "funcionarios", "clientes", "sessoes", "tokens_recuperacao", "limites_tentativa", "usuarios", "tentativas_pin" RESTART IDENTITY CASCADE'
   );
   await prisma.plano.createMany({
     data: [
@@ -134,12 +169,42 @@ async function entrarComo(email: string) {
   ambiente.cookies.set(COOKIE_SESSAO, r.token);
 }
 
+/** Login do administrador da PLATAFORMA (identidade e cookie próprios; não usa nenhuma sessão de conveniência). */
+async function entrarComoPlataforma(email = "dono@sysgc.com") {
+  const r = await autenticarPlataforma({ email, senha: SENHA, ip: "10.0.0.2" });
+  if (!r.ok) throw new Error("login de teste da plataforma falhou");
+  ambiente.cookies.set(COOKIE_PLATAFORMA, r.token);
+}
+
+/**
+ * Aceite do contrato registrado no SERVIDOR antes de qualquer contratação, como no fluxo real (texto montado pelo servidor,
+ * hash do que a tela exibiu e caixa marcada). Devolve o id do aceite.
+ */
+async function aceitar(plano: "ANUAL" | "MENSAL", o: { nome?: string; documento?: string; email?: string | null; organizacaoId?: string; agora?: Date } = {}): Promise<string> {
+  const u = await prisma.usuario.findUnique({ where: { id: ids.usuarioAdmin }, select: { id: true, nome: true, email: true } }).then((x) => x ?? { id: ids.usuarioAdmin, nome: "Admin Loja", email: "admin@loja.com" }); // alguns testes limpam o banco no meio
+  const dados = { planoCodigo: plano, nome: o.nome ?? "Conveniência União", documento: o.documento ?? DOC, email: o.email === undefined ? "loja@exemplo.com" : o.email, ...COBRANCA_TESTE, agora: o.agora };
+  const previa = await montarPreviaContratacao(dados);
+  const r = await registrarAceite({ organizacaoId: o.organizacaoId ?? ids.org, finalidade: "CONTRATACAO", ...dados, usuario: u, ip: "10.0.0.1", userAgent: "teste", versaoExibida: previa.versao, hashExibido: previa.sha256, checkboxMarcado: true });
+  return r.aceiteId;
+}
+
+/** Aceite do contrato da RENOVAÇÃO (novo contrato de 12 meses do Plano A). */
+async function aceitarRenovacao(assinaturaId: string): Promise<string> {
+  const u = await prisma.usuario.findUnique({ where: { id: ids.usuarioAdmin }, select: { id: true, nome: true, email: true } }).then((x) => x ?? { id: ids.usuarioAdmin, nome: "Admin Loja", email: "admin@loja.com" }); // alguns testes limpam o banco no meio
+  const a = await prisma.assinatura.findUniqueOrThrow({ where: { id: assinaturaId } });
+  const org = await prisma.organizacao.findUniqueOrThrow({ where: { id: a.organizacao_id } });
+  const previa = await montarPreviaRenovacao({ assinaturaId });
+  const r = await registrarAceite({ organizacaoId: org.id, finalidade: "RENOVACAO", assinaturaId, planoCodigo: "ANUAL", nome: org.nome, documento: org.documento ?? "", email: org.email_cobranca, usuario: u, ip: null, userAgent: "teste", versaoExibida: previa.versao, hashExibido: previa.sha256, checkboxMarcado: true });
+  return r.aceiteId;
+}
+
 let api: FakeAsaas;
 
 /** Contrata NO DIA informado (o relógio vai para esse dia): a data da contratação é a âncora e a 1ª parcela vence nela. */
 async function contratar(plano: "ANUAL" | "MENSAL" = "ANUAL", diaDaContratacao?: string) {
   if (diaDaContratacao) hoje(diaDaContratacao);
-  const r = await contratarPlano({ organizacaoId: ids.org, planoCodigo: plano, nome: "Conveniência União", documento: DOC, email: "loja@exemplo.com", usuarioId: ids.usuarioAdmin, ip: "10.0.0.1", api });
+  const aceiteId = await aceitar(plano);
+  const r = await contratarPlano({ organizacaoId: ids.org, planoCodigo: plano, nome: "Conveniência União", documento: DOC, email: "loja@exemplo.com", usuarioId: ids.usuarioAdmin, ip: "10.0.0.1", api, aceiteId });
   const contrato = await prisma.contrato.findUniqueOrThrow({ where: { id: r.contratoId } });
   return { ...r, subId: contrato.asaas_subscription_id!, contrato };
 }
@@ -168,7 +233,8 @@ beforeEach(async () => {
   ambiente.cabecalhos.clear();
   await limpar();
   const admin = await criarUsuarioDeTeste({ nome: "Admin Loja", email: "admin@loja.com", senha: SENHA, papel: "admin" });
-  const dono = await criarUsuarioDeTeste({ nome: "Dono SYSGC", email: "dono@sysgc.com", senha: SENHA, papel: "admin" });
+  // O administrador da PLATAFORMA é uma identidade independente (tabela própria), nunca um usuário de conveniência.
+  const dono = await prisma.administradorPlataforma.create({ data: { nome: "Dono SYSGC", email: "dono@sysgc.com", senha_hash: await gerarHashSenha(SENHA), senha_alterada_em: new Date() } });
   const op = await criarUsuarioDeTeste({ nome: "Operador", email: "op@loja.com", senha: SENHA, papel: "operador" });
   ids.usuarioAdmin = admin.id;
   ids.operador = op.id;
@@ -219,7 +285,7 @@ describe("contratação anual", () => {
   });
 
   it("documento inválido e nome vazio são recusados antes de gravar", async () => {
-    const base = { organizacaoId: ids.org, planoCodigo: "ANUAL" as const, nome: "Loja", documento: DOC, usuarioId: ids.usuarioAdmin, ip: null, api };
+    const base = { organizacaoId: ids.org, planoCodigo: "ANUAL" as const, nome: "Loja", documento: DOC, usuarioId: ids.usuarioAdmin, ip: null, api, aceiteId: randomUUID() };
     await expect(contratarPlano({ ...base, documento: "12345678900" })).rejects.toMatchObject({ codigo: "DOCUMENTO_INVALIDO" });
     await expect(contratarPlano({ ...base, nome: " " })).rejects.toMatchObject({ codigo: "NOME_INVALIDO" });
     expect(await prisma.assinatura.count()).toBe(0);
@@ -260,8 +326,8 @@ describe("recontratação não apaga dívida", () => {
     const c = await contratar("ANUAL", "2026-03-04"); // plano fechado: o cancelamento é decidido pela plataforma
     hoje("2026-03-20"); // 1ª parcela vencida há 16 dias (suspensa)
     await persistirAvaliacao(c.assinaturaId, "SISTEMA");
-    await solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "cancelando para fugir da dívida", api });
-    await aprovarCancelamento({ assinaturaId: c.assinaturaId, adminId: ids.usuarioAdmin, efetivoEm: "2026-03-20", justificativa: "acordo comercial registrado", api });
+    await solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "cancelando para fugir da dívida", cienteDaMulta: true, api });
+    await aprovarCancelamento({ assinaturaId: c.assinaturaId, adminId: await adminDaPlataforma(), efetivoEm: "2026-03-20", justificativa: "acordo comercial registrado", api });
     expect(await prisma.cobranca.count({ where: { assinatura_id: c.assinaturaId, status: "PENDENTE", vencimento: { lt: new Date("2026-03-20") } } })).toBe(1); // a vencida continua devendo
     hoje("2026-03-21");
     await persistirAvaliacao(c.assinaturaId, "SISTEMA");
@@ -375,10 +441,11 @@ describe("plano anual: doze cobranças, encerramento e renovação", () => {
       await pagar(c.subId, n, somarMeses("2026-03-04", n - 1));
     }
     hoje("2026-12-01"); // 93 dias antes do fim: fora da janela
-    await expect(renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: null, api })).rejects.toMatchObject({ codigo: "FORA_DA_JANELA" });
+    await expect(renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: null, api, aceiteId: await aceitarRenovacao(c.assinaturaId) })).rejects.toMatchObject({ codigo: "FORA_DA_JANELA" });
 
     hoje("2027-02-10"); // 22 dias antes do fim
-    const resultados = await Promise.allSettled([1, 2, 3].map(() => renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: "1.1.1.1", api })).map((p) => p));
+    const aceiteRenovacao = await aceitarRenovacao(c.assinaturaId);
+    const resultados = await Promise.allSettled([1, 2, 3].map(() => renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: "1.1.1.1", api, aceiteId: aceiteRenovacao })).map((p) => p));
     expect(resultados.filter((r) => r.status === "fulfilled")).toHaveLength(1);
     const contratos = await prisma.contrato.findMany({ where: { assinatura_id: c.assinaturaId }, orderBy: { ciclo_numero: "asc" } });
     expect(contratos.map((x) => x.ciclo_numero)).toEqual([1, 2]);
@@ -391,7 +458,7 @@ describe("plano anual: doze cobranças, encerramento e renovação", () => {
     expect(await prisma.licencaHistorico.count({ where: { assinatura_id: c.assinaturaId, acao: "RENOVAR" } })).toBe(1);
 
     // renovar de novo (já renovado): recusado
-    await expect(renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: null, api })).rejects.toBeInstanceOf(LicencaErro);
+    await expect(renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: null, api, aceiteId: await aceitarRenovacao(c.assinaturaId) })).rejects.toBeInstanceOf(LicencaErro);
     // no dia do fim do ciclo 1 o contrato NÃO fica ENCERRADA (foi renovado) e o ciclo 2 vira o vigente
     hoje("2027-03-04");
     const av = await persistirAvaliacao(c.assinaturaId, "SISTEMA");
@@ -406,7 +473,7 @@ describe("plano anual: doze cobranças, encerramento e renovação", () => {
       await pagar(c.subId, n, somarMeses("2026-03-04", n - 1));
     }
     hoje("2027-03-08");
-    const r = await renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: null, api });
+    const r = await renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: null, api, aceiteId: await aceitarRenovacao(c.assinaturaId) });
     const novo = await prisma.contrato.findUniqueOrThrow({ where: { id: r.contratoId } });
     expect(novo.ciclo_numero).toBe(2);
     expect(novo.inicio.toISOString().slice(0, 10)).toBe("2027-03-08"); // nova contratação celebrada hoje: âncora e 1ª parcela hoje
@@ -659,44 +726,68 @@ async function mensalPronta(dia = "2026-03-04") {
 }
 
 describe("cancelamento", () => {
-  it("Plano B (recorrência contínua): ANTES de 12 meses o cancelamento é RECUSADO pelo servidor (dia anterior incluído) e nada muda", async () => {
+  it("Plano B: ANTES de 12 meses o pedido de cancelamento antecipado é REGISTRADO como PENDENTE, com a multa de 20% calculada e informada — nada é encerrado, cobrado nem enviado ao Asaas", async () => {
     const c = await contratar("MENSAL", "2026-03-04");
     await pagar(c.subId, 1, "2026-03-04", VALOR_MENSAL / 100);
-    const foto = async () => ({
-      a: await prisma.assinatura.findUniqueOrThrow({ where: { id: c.assinaturaId } }),
-      contratos: await prisma.contrato.findMany(),
-      cobrancas: await prisma.cobranca.findMany({ orderBy: { numero_parcela: "asc" } }),
-    });
-    const antes = await foto();
-    for (const dia of ["2026-03-10", "2026-12-10", "2027-03-03"]) {
-      hoje(dia);
-      await expect(solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "quero sair", api })).rejects.toMatchObject({ codigo: "PRAZO_MINIMO" });
-    }
-    const depois = await foto();
-    expect(depois.a.cancelamento_pedido_em).toBeNull();
-    expect(depois.a).toEqual(antes.a); // a recusa não grava NADA na assinatura
-    expect(depois.contratos).toEqual(antes.contratos);
-    expect(depois.cobrancas).toEqual(antes.cobrancas);
-    expect(api.cancelamentos).toEqual([]);
-    expect(await prisma.licencaHistorico.count({ where: { acao: { in: ["CANCELAR", "CANCELAMENTO_SOLICITADO"] } } })).toBe(0);
-  });
+    hoje("2026-08-10");
+    const cobrancasAntes = await prisma.cobranca.findMany({ orderBy: { numero_parcela: "asc" } });
+    const contratosAntes = await prisma.contrato.findMany();
+    const pedido = { assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "quero sair", api };
 
-  it("Plano B: a CHAMADA DIRETA à Server Action também é recusada antes do prazo, mesmo com a assinatura suspensa, e a tela mostra a data", async () => {
-    const c = await contratar("MENSAL", "2026-03-04");
-    hoje("2027-03-03"); // 1 dia antes do fim do prazo mínimo (e com parcelas vencidas: suspensa)
-    await entrarComo("admin@loja.com");
-    const r = await solicitarCancelamentoAction("quero cancelar já");
-    expect(r.sucesso).toBe(false);
-    expect(r.erro).toMatch(/prazo mínimo de 12 meses termina em 2027-03-04/);
+    // sem a ciência do demonstrativo da multa não se registra nada
+    await expect(solicitarCancelamento(pedido)).rejects.toMatchObject({ codigo: "CIENCIA_MULTA_OBRIGATORIA" });
     expect((await prisma.assinatura.findUniqueOrThrow({ where: { id: c.assinaturaId } })).cancelamento_pedido_em).toBeNull();
+
+    const r = await solicitarCancelamento({ ...pedido, cienteDaMulta: true });
+    const multa = Math.floor((6 * VALOR_MENSAL * 20 + 50) / 100); // parcelas 7 a 12 ainda vencem depois de 10/08: 20% do saldo
+    expect(r).toMatchObject({ pendente: true, efetivadoEm: null, tipo: "RESCISAO_ANTECIPADA", repetido: false, multaCentavos: multa });
+    expect(r.demonstrativo).toMatchObject({ percentual: 20, saldoCentavos: 6 * VALOR_MENSAL, multaCentavos: multa, cobrancaAutomatica: false });
+
+    const a = await prisma.assinatura.findUniqueOrThrow({ where: { id: c.assinaturaId } });
+    expect(a).toMatchObject({ cancelamento_tipo: "RESCISAO_ANTECIPADA", cancelamento_multa_centavos: multa, cancelamento_efetivo_em: null });
+    expect(a.cancelamento_pedido_em).not.toBeNull();
+    // NADA foi encerrado, cobrado ou enviado ao Asaas
+    expect(await prisma.contrato.findMany()).toEqual(contratosAntes);
+    expect(await prisma.cobranca.findMany({ orderBy: { numero_parcela: "asc" } })).toEqual(cobrancasAntes);
     expect(api.cancelamentos).toEqual([]);
-    const painel = (await obterPainel()).assinatura!;
-    expect(painel).toMatchObject({ recorrente: true, prazoMinimoAte: "2027-03-04", podeCancelar: false });
-    // operador: negado por papel, independentemente do prazo
-    await entrarComo("op@loja.com");
-    expect((await solicitarCancelamentoAction("quero cancelar")).sucesso).toBe(false);
+    expect(api.assinaturas.size).toBe(1);
+    expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado).toMatchObject({ cancelamentoAgendado: false });
+    // auditoria
+    const h = await prisma.licencaHistorico.findMany({ where: { acao: "CANCELAMENTO_SOLICITADO" } });
+    expect(h).toHaveLength(1);
+    expect(h[0]).toMatchObject({ origem: "CLIENTE", usuario_id: ids.usuarioAdmin, assinatura_id: c.assinaturaId });
+    expect(h[0].detalhes).toMatchObject({ tipo: "RESCISAO_ANTECIPADA", multaCentavos: multa, saldoCentavos: 6 * VALOR_MENSAL, cobrancaAutomatica: false, cienteDaMulta: true, parcelasRestantes: [7, 8, 9, 10, 11, 12] });
+    // a administração é avisada para tratar a multa MANUALMENTE; o cliente também
+    const plat = await prisma.licencaNotificacao.findMany({ where: { assinatura_id: c.assinaturaId, destino: "PLATAFORMA", tipo: "CANCELAMENTO_PEDIDO_PLATAFORMA" } });
+    expect(plat).toHaveLength(1);
+    expect(plat[0].mensagem).toContain("MANUALMENTE");
+    expect(await notifs(c.assinaturaId)).toContain("CANCELAMENTO");
   });
 
+  it("Plano B: a Server Action exige a ciência da multa, registra o pedido pendente e o painel mostra o demonstrativo; o operador é negado", async () => {
+    const c = await contratar("MENSAL", "2026-03-04");
+    hoje("2026-10-10");
+    await entrarComo("admin@loja.com");
+    const antes = (await obterPainel()).assinatura!;
+    expect(antes).toMatchObject({ recorrente: true, prazoMinimoAte: "2027-03-04", podeCancelar: true, rescisaoAntecipada: true, cancelamento: null });
+    const sem = await solicitarCancelamentoAction("quero cancelar já");
+    expect(sem.sucesso).toBe(false);
+    expect(sem.erro).toMatch(/demonstrativo da multa de 20%/);
+    expect((await prisma.assinatura.findUniqueOrThrow({ where: { id: c.assinaturaId } })).cancelamento_pedido_em).toBeNull();
+
+    const r = await solicitarCancelamentoAction("quero cancelar já", { cienteDaMulta: true });
+    expect(r).toMatchObject({ sucesso: true, pendente: true, efetivadoEm: null, tipo: "RESCISAO_ANTECIPADA", repetido: false });
+    expect(r.multaCentavos).toBe(Math.floor((4 * VALOR_MENSAL * 20 + 50) / 100)); // parcelas 9 a 12 (a 8ª venceu em 04/10)
+    expect(r.memoria!.join(" ")).toContain("nenhuma cobrança é criada automaticamente");
+    expect(api.cancelamentos).toEqual([]);
+    const depois = (await obterPainel()).assinatura!;
+    expect(depois).toMatchObject({ podeCancelar: false, cancelamentoSolicitado: true, cancelamentoEfetivoEm: null });
+    expect(depois.cancelamento).toMatchObject({ tipo: "RESCISAO_ANTECIPADA", multaCentavos: r.multaCentavos, efetivoEm: null });
+    expect(depois.cancelamento!.memoria.length).toBeGreaterThan(3);
+    // operador: negado por papel
+    await entrarComo("op@loja.com");
+    expect((await solicitarCancelamentoAction("quero cancelar", { cienteDaMulta: true })).sucesso).toBe(false);
+  });
   it("Plano B: DEPOIS dos 12 meses o cancelamento é permitido, interrompe só as cobranças FUTURAS e preserva contratos, parcelas, pagamentos e histórico", async () => {
     const c = await mensalPronta("2026-03-04"); // relógio em 2027-03-04
     const antes = await prisma.cobranca.findMany({ where: { contrato_id: c.contratoId }, orderBy: { numero_parcela: "asc" } });
@@ -744,24 +835,32 @@ describe("cancelamento", () => {
     expect(api.cancelamentos).toEqual([c.subId]);
   });
 
-  it("ANUAL: o pedido é só REGISTRADO (nenhuma multa/saldo inventada, acesso e cobranças intactos) até a plataforma decidir", async () => {
+  it("ANUAL: o pedido é REGISTRADO como pendente com a MESMA multa de 20% (acesso e cobranças intactos) até a plataforma decidir; a multa não vira cobrança", async () => {
     const c = await contratar("ANUAL", "2026-03-04");
     hoje("2026-03-04");
     await pagar(c.subId, 1, "2026-03-04");
     hoje("2026-04-04");
     await pagar(c.subId, 2, "2026-04-04");
     hoje("2026-04-10");
-    const r = await solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "quero sair", api });
-    expect(r.efetivadoEm).toBeNull();
+    const totalAntes = await prisma.cobranca.count();
+    const r = await solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "quero sair", cienteDaMulta: true, api });
+    const multa = Math.floor((10 * VALOR_ANUAL * 20 + 50) / 100); // parcelas 3 a 12
+    expect(r).toMatchObject({ efetivadoEm: null, pendente: true, tipo: "RESCISAO_ANTECIPADA", multaCentavos: multa });
+    expect(await prisma.cobranca.count()).toBe(totalAntes); // nenhuma cobrança da multa
     expect(await prisma.cobranca.count({ where: { contrato_id: c.contratoId, status: "CANCELADA" } })).toBe(0);
     expect(api.cancelamentos).toEqual([]);
     expect(await prisma.cobranca.aggregate({ where: { contrato_id: c.contratoId }, _sum: { valor_centavos: true } })).toMatchObject({ _sum: { valor_centavos: 12 * VALOR_ANUAL } });
     expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado!.acesso).toBe("LIBERADO");
 
-    await expect(aprovarCancelamento({ assinaturaId: c.assinaturaId, adminId: ids.usuarioAdmin, efetivoEm: "2026-05-01", justificativa: "curta" })).rejects.toMatchObject({ codigo: "JUSTIFICATIVA_OBRIGATORIA" });
-    await aprovarCancelamento({ assinaturaId: c.assinaturaId, adminId: ids.usuarioAdmin, efetivoEm: "2026-05-01", justificativa: "acordo comercial registrado", api });
+    await expect(aprovarCancelamento({ assinaturaId: c.assinaturaId, adminId: await adminDaPlataforma(), efetivoEm: "2026-05-01", justificativa: "curta" })).rejects.toMatchObject({ codigo: "JUSTIFICATIVA_OBRIGATORIA" });
+    await aprovarCancelamento({ assinaturaId: c.assinaturaId, adminId: await adminDaPlataforma(), efetivoEm: "2026-05-01", justificativa: "acordo comercial registrado", api });
     expect(api.cancelamentos).toEqual([c.subId]);
-    expect(await prisma.licencaHistorico.count({ where: { acao: "CANCELAMENTO_APROVADO" } })).toBe(1);
+    const aprov = await prisma.licencaHistorico.findMany({ where: { acao: "CANCELAMENTO_APROVADO" } });
+    expect(aprov).toHaveLength(1);
+    // o tratamento registra a multa FINAL (com a data efetiva) para a cobrança MANUAL; nenhuma cobrança é criada
+    expect(aprov[0].detalhes).toMatchObject({ tipo: "RESCISAO_ANTECIPADA", multaPedidoCentavos: multa, multaFinalCentavos: Math.floor((10 * VALOR_ANUAL * 20 + 50) / 100), cobrancaAutomatica: false });
+    expect(String((aprov[0].detalhes as { tratamentoDaMulta: string }).tratamentoDaMulta)).toContain("manual");
+    expect(await prisma.cobranca.count({ where: { contrato_id: c.contratoId, status: { notIn: ["PENDENTE", "CONFIRMADA", "CANCELADA"] } } })).toBe(0);
     hoje("2026-05-02");
     expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado!.estado).toBe("CANCELADA");
   });
@@ -873,7 +972,7 @@ describe("bloqueio no servidor: nenhuma chamada direta contorna a suspensão", (
     await entrarComo("op@loja.com");
     expect((await obterPainelAssinaturaAction()).sucesso).toBe(true);
     expect((await solicitarCancelamentoAction("quero cancelar")).sucesso).toBe(false);
-    expect((await contratarPlanoAction({ planoCodigo: "ANUAL", nome: "x", documento: DOC, aceiteCondicoes: true })).sucesso).toBe(false);
+    expect((await contratarPlanoAction({ planoCodigo: "ANUAL", aceiteId: randomUUID() })).sucesso).toBe(false);
   });
 
   it("pagamento confirmado DESBLOQUEIA sozinho: a mesma venda recusada antes é aceita depois, sem duplicar", async () => {
@@ -938,7 +1037,7 @@ async function atualizarSituacao() {
 
 // =========================================================================== área da plataforma (permissões)
 describe("área da plataforma e permissões", () => {
-  it("só o administrador da plataforma (papel admin + e-mail listado) acessa; administrador da loja e operador não", async () => {
+  it("só o administrador da PLATAFORMA (sessão própria) acessa; administrador da loja e operador, mesmo logados, não", async () => {
     await contratar("MENSAL", "2026-03-04");
     await entrarComo("op@loja.com");
     expect((await listarPlataformaAction()).sucesso).toBe(false);
@@ -949,7 +1048,8 @@ describe("área da plataforma e permissões", () => {
     expect((await aplicarOverrideAction({ assinaturaId: a.id, estado: "LIBERADA", motivo: "liberar a própria assinatura", ate: "2026-03-10" })).sucesso).toBe(false);
     expect(await prisma.licencaHistorico.count({ where: { origem: "ADMIN" } })).toBe(0);
 
-    await entrarComo("dono@sysgc.com");
+    ambiente.cookies.clear();
+    await entrarComoPlataforma();
     const r = await listarPlataformaAction();
     expect(r.sucesso).toBe(true);
     expect(r.assinaturas).toHaveLength(1);
@@ -957,10 +1057,13 @@ describe("área da plataforma e permissões", () => {
     expect(await prisma.licencaHistorico.count({ where: { origem: "ADMIN", acao: "SUSPENDER_MANUAL" } })).toBe(1);
   });
 
-  it("sem PLATAFORMA_ADMIN_EMAILS configurado, ninguém é administrador da plataforma", async () => {
-    delete process.env.PLATAFORMA_ADMIN_EMAILS;
-    await entrarComo("dono@sysgc.com");
+  it("sem PLATAFORMA_ADMIN_EMAILS configurado, ninguém é administrador da plataforma (nem com sessão já aberta)", async () => {
+    await entrarComoPlataforma();
+    expect((await listarPlataformaAction()).sucesso).toBe(true);
+    delete process.env.PLATAFORMA_ADMIN_EMAILS; // a lista é conferida a CADA validação: remover o e-mail tira o acesso na hora
     expect((await listarPlataformaAction()).sucesso).toBe(false);
+    ambiente.cookies.clear();
+    expect(await autenticarPlataforma({ email: "dono@sysgc.com", senha: SENHA, ip: "10.0.0.2" })).toMatchObject({ ok: false, motivo: "credenciais" });
   });
 });
 
@@ -970,7 +1073,7 @@ describe("isolamento entre clientes (organizações)", () => {
     const a = await contratar("MENSAL", "2026-03-04");
     const org2 = (await prisma.organizacao.create({ data: { nome: "Outro Cliente" } })).id;
     hoje("2026-03-18"); // a outra organização contrata depois: 1ª parcela vence em 18/03
-    const b0 = await contratarPlano({ organizacaoId: org2, planoCodigo: "ANUAL", nome: "Outro Cliente", documento: "11222333000181", usuarioId: null, ip: null, api });
+    const b0 = await contratarPlano({ organizacaoId: org2, planoCodigo: "ANUAL", nome: "Outro Cliente", documento: "11222333000181", usuarioId: null, ip: null, api, aceiteId: await aceitar("ANUAL", { organizacaoId: org2, nome: "Outro Cliente", documento: "11222333000181" }) });
     const b = { ...b0, subId: (await prisma.contrato.findUniqueOrThrow({ where: { id: b0.contratoId } })).asaas_subscription_id! };
 
     hoje("2026-03-20"); // A está suspensa (16 dias); B está no 2º dia de atraso (tolerância)
@@ -1002,7 +1105,7 @@ describe("isolamento entre clientes (organizações)", () => {
   it("marcar avisos como lidos só afeta a organização da instalação (ids de outra organização são ignorados)", async () => {
     const a = await contratar("MENSAL", "2026-03-04");
     const org2 = (await prisma.organizacao.create({ data: { nome: "Outro Cliente" } })).id;
-    const b = await contratarPlano({ organizacaoId: org2, planoCodigo: "MENSAL", nome: "Outro Cliente", documento: "11222333000181", usuarioId: null, ip: null, api });
+    const b = await contratarPlano({ organizacaoId: org2, planoCodigo: "MENSAL", nome: "Outro Cliente", documento: "11222333000181", usuarioId: null, ip: null, api, aceiteId: await aceitar("MENSAL", { organizacaoId: org2, nome: "Outro Cliente", documento: "11222333000181" }) });
     hoje("2026-03-10");
     await avaliarOrganizacao(ids.org, { conciliar: false });
     await avaliarOrganizacao(org2, { conciliar: false });
@@ -1063,7 +1166,7 @@ describe("os dois planos têm contrato inicial de 12 meses", () => {
     expect(api.assinaturas.get(b.subId)!.entrada.maxPayments).toBeUndefined();
     expect(api.assinaturas.get(b.subId)!.entrada.endDate).toBeUndefined();
     const painelB = (await obterPainel()).assinatura!;
-    expect(painelB).toMatchObject({ recorrente: true, prazoMinimoAte: "2027-03-15", podeCancelar: false, planoNome: "Plano anual com recorrência contínua", parcelasPrevistas: null });
+    expect(painelB).toMatchObject({ recorrente: true, prazoMinimoAte: "2027-03-15", podeCancelar: true, rescisaoAntecipada: true, planoNome: "Plano anual com recorrência contínua", parcelasPrevistas: null });
 
     const painel = await obterPainel();
     expect(painel.planos.map((p) => [p.codigo, p.nome, p.mesesContrato])).toEqual([["ANUAL", "Plano anual fechado", 12], ["MENSAL", "Plano anual com recorrência contínua", 12]]);
@@ -1085,7 +1188,7 @@ describe("os dois planos têm contrato inicial de 12 meses", () => {
     expect(api.assinaturas.size).toBe(1);
     expect(api.cancelamentos).toEqual([]);
     // só o aceite expresso cria o novo contrato
-    await renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: null, api });
+    await renovarContrato({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, ip: null, api, aceiteId: await aceitarRenovacao(c.assinaturaId) });
     expect(await prisma.contrato.count()).toBe(2);
   });
 
@@ -1121,8 +1224,8 @@ describe("os dois planos têm contrato inicial de 12 meses", () => {
     const imutaveis = async () => (await prisma.contrato.findMany()).map(({ status: _s, updated_at: _u, ...resto }) => resto); // o status é derivado (aguardando → ativo) e pode ser reavaliado
     const antes = await imutaveis();
     hoje("2026-12-01");
-    expect((await obterPainel()).assinatura).toMatchObject({ prazoMinimoAte: "2027-03-04", podeCancelar: false, recorrente: true });
-    await expect(solicitarCancelamento({ assinaturaId: a.id, usuarioId: null, motivo: "quero sair", api })).rejects.toMatchObject({ codigo: "PRAZO_MINIMO" });
+    expect((await obterPainel()).assinatura).toMatchObject({ prazoMinimoAte: "2027-03-04", podeCancelar: true, rescisaoAntecipada: true, recorrente: true });
+    expect((await demonstrarCancelamento({ assinaturaId: a.id })).situacao).toBe("ANTES_DO_PRAZO_MINIMO"); // só calcula: nada é gravado
     expect(await imutaveis()).toEqual(antes); // início (âncora), valor, tipo, ciclo e aceite permanecem como gravados
     hoje("2027-03-04");
     expect((await solicitarCancelamento({ assinaturaId: a.id, usuarioId: null, motivo: "prazo cumprido", api })).efetivadoEm).toBe("2027-03-04"); // período já pago (parcela 1) terminou há muito: efetiva hoje
@@ -1229,7 +1332,7 @@ describe("tolerância de 7 dias, falha de cartão e cortesia administrativa", ()
     hoje(d);
     return persistirAvaliacao(id, "SISTEMA");
   };
-  const donoId = async () => (await prisma.usuario.findUniqueOrThrow({ where: { email: "dono@sysgc.com" } })).id;
+  const donoId = async () => (await prisma.administradorPlataforma.findUniqueOrThrow({ where: { email: "dono@sysgc.com" } })).id;
   const notifsPlat = async (assinaturaId: string) => (await prisma.licencaNotificacao.findMany({ where: { assinatura_id: assinaturaId, destino: "PLATAFORMA" }, orderBy: { created_at: "asc" } })).map((n) => n.tipo);
   const cobranca1 = (contratoId: string) => prisma.cobranca.findFirstOrThrow({ where: { contrato_id: contratoId, numero_parcela: 1 } });
   const cortesias = (assinaturaId: string) => prisma.licencaCortesia.findMany({ where: { assinatura_id: assinaturaId }, orderBy: { created_at: "asc" } });
@@ -1484,7 +1587,7 @@ describe("tolerância de 7 dias, falha de cartão e cortesia administrativa", ()
       expect((await cortesias(c.assinaturaId))[0]).toMatchObject({ dias: 3 });
     });
 
-    it("permissão: só o administrador da plataforma concede; o responsável gravado é o da SESSÃO", async () => {
+    it("permissão: só o administrador da PLATAFORMA (sessão própria) concede; o responsável gravado é o da SESSÃO", async () => {
       const c = await contratar("MENSAL", VENC);
       hoje("2026-03-10");
       const entrada = { assinaturaId: c.assinaturaId, dias: 2, justificativa: "tentativa de concessão de teste" };
@@ -1493,7 +1596,8 @@ describe("tolerância de 7 dias, falha de cartão e cortesia administrativa", ()
       await entrarComo("admin@loja.com"); // administrador da LOJA não pode dar cortesia à própria assinatura
       expect(await concederCortesiaAction(entrada)).toMatchObject({ sucesso: false, erro: expect.stringMatching(/plataforma/i) });
       expect(await cortesias(c.assinaturaId)).toHaveLength(0);
-      await entrarComo("dono@sysgc.com");
+      ambiente.cookies.clear();
+      await entrarComoPlataforma();
       const r = await concederCortesiaAction({ ...entrada, concedidaPor: "outra-pessoa" } as typeof entrada);
       expect(r).toMatchObject({ sucesso: true, suspensaoEfetivaEm: "2026-03-14" });
       expect((await cortesias(c.assinaturaId))[0].concedida_por).toBe(await donoId());
@@ -1506,7 +1610,9 @@ describe("tolerância de 7 dias, falha de cartão e cortesia administrativa", ()
       await concederCortesia({ assinaturaId: c.assinaturaId, dias: 30, justificativa: "prazo para regularização do cartão", adminId: await donoId() });
       const contrato = await prisma.contrato.findUniqueOrThrow({ where: { id: c.contratoId } });
       expect(prazoMinimoAte(dia_(contrato.inicio))).toBe("2027-03-04");
-      await expect(solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "quero cancelar", api })).rejects.toMatchObject({ codigo: "PRAZO_MINIMO" });
+      const d = await demonstrarCancelamento({ assinaturaId: c.assinaturaId });
+      expect(d.situacao).toBe("ANTES_DO_PRAZO_MINIMO"); // a cortesia não libera o cancelamento sem multa
+      expect(d.multa.multaCentavos).toBeGreaterThan(0);
     });
 
     it("a área da plataforma mostra os 4 marcos (vencimento, fim da tolerância, cortesia, suspensão), quem concedeu, e os avisos; o cliente não vê os avisos da plataforma", async () => {
@@ -1522,7 +1628,7 @@ describe("tolerância de 7 dias, falha de cartão e cortesia administrativa", ()
       expect(linha.inadimplencia!.cortesias).toHaveLength(1);
       expect(linha.inadimplencia!.cortesias[0]).toMatchObject({ dias: 5, concedidaPorNome: "Dono SYSGC", limiteResultante: "2026-03-16" });
 
-      await entrarComo("dono@sysgc.com");
+      await entrarComoPlataforma();
       const r = await listarPlataformaAction();
       expect(r.notificacoes!.map((n) => n.tipo)).toContain("INADIMPLENCIA_PLATAFORMA");
       expect(r.notificacoes!.every((n) => n.organizacao === "Conveniência União")).toBe(true);
@@ -1548,8 +1654,15 @@ const dia_ = (d: Date) => d.toISOString().slice(0, 10);
 describe("contratação pelo Asaas Checkout hospedado", () => {
   const APP = "https://app.teste.local";
   const dadosCliente = { nome: "Conveniência União", documento: DOC, email: "loja@exemplo.com" };
-  const iniciar = (plano: "ANUAL" | "MENSAL" = "MENSAL", extra: Partial<Parameters<typeof iniciarCheckout>[0]> = {}) =>
-    iniciarCheckout({ organizacaoId: ids.org, planoCodigo: plano, ...dadosCliente, usuarioId: ids.usuarioAdmin, ip: "10.0.0.1", api, appUrl: APP, ...extra });
+  /**
+   * Como no fluxo real: primeiro o ACEITE do contrato é registrado no servidor (com os dados do contratante), depois o Checkout é
+   * iniciado com o id do aceite. `nome`/`documento`/`email` em `extra` valem para o aceite; `aceiteId` em `extra` substitui o aceite.
+   */
+  const iniciar = async (plano: "ANUAL" | "MENSAL" = "MENSAL", extra: Partial<Parameters<typeof iniciarCheckout>[0]> & { nome?: string; documento?: string; email?: string | null } = {}) => {
+    const { nome, documento, email, ...resto } = extra;
+    const aceiteId = resto.aceiteId ?? (await aceitar(plano, { nome: nome ?? dadosCliente.nome, documento: documento ?? dadosCliente.documento, email: email === undefined ? dadosCliente.email : email, agora: resto.agora }));
+    return iniciarCheckout({ organizacaoId: ids.org, planoCodigo: plano, usuarioId: ids.usuarioAdmin, ip: "10.0.0.1", api, appUrl: APP, ...resto, aceiteId });
+  };
   const intencao = (id?: string) => prisma.licencaCheckout.findFirstOrThrow({ where: id ? { id } : { organizacao_id: ids.org }, orderBy: { created_at: "desc" } });
   const semContrato = async () => {
     expect(await prisma.contrato.count()).toBe(0);
@@ -1620,7 +1733,7 @@ describe("contratação pelo Asaas Checkout hospedado", () => {
     it("preço, plano e identificadores vêm do servidor: campos extras do navegador são ignorados", async () => {
       hoje("2026-03-04");
       await entrarComo("admin@loja.com");
-      const entrada = { planoCodigo: "MENSAL", nome: "Conveniência União", documento: DOC, aceiteCondicoes: true, valorCentavos: 1, valor: 0.01, organizacaoId: randomUUID(), externalReference: "x" } as unknown as Parameters<typeof contratarPlanoAction>[0];
+      const entrada = { planoCodigo: "MENSAL", aceiteId: await aceitar("MENSAL"), valorCentavos: 1, valor: 0.01, organizacaoId: randomUUID(), externalReference: "x" } as unknown as Parameters<typeof contratarPlanoAction>[0];
       const spy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("rede bloqueada nos testes"));
       const r = await contratarPlanoAction(entrada); // sem chave do Asaas no ambiente de teste: não chega a falar com a rede
       expect(r.sucesso).toBe(false);
@@ -1634,9 +1747,9 @@ describe("contratação pelo Asaas Checkout hospedado", () => {
     it("exige administrador da loja, aceite e APP_URL; sem APP_URL nada é criado", async () => {
       hoje("2026-03-04");
       await entrarComo("op@loja.com");
-      expect((await contratarPlanoAction({ planoCodigo: "MENSAL", nome: "X Y", documento: DOC, aceiteCondicoes: true })).sucesso).toBe(false);
+      expect((await contratarPlanoAction({ planoCodigo: "MENSAL", aceiteId: randomUUID() })).sucesso).toBe(false);
       await entrarComo("admin@loja.com");
-      expect(await contratarPlanoAction({ planoCodigo: "MENSAL", nome: "X Y", documento: DOC, aceiteCondicoes: false })).toMatchObject({ sucesso: false });
+      expect(await contratarPlanoAction({ planoCodigo: "MENSAL", aceiteId: "" })).toMatchObject({ sucesso: false });
       delete process.env.APP_URL;
       await expect(iniciar("MENSAL", { appUrl: undefined })).rejects.toMatchObject({ codigo: "APP_URL_AUSENTE" });
       expect(await prisma.licencaCheckout.count()).toBe(0);
@@ -1997,10 +2110,13 @@ describe("contratação pelo Asaas Checkout hospedado", () => {
       await expect(solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "quero cancelar", api })).resolves.toBeTruthy(); // depois do prazo mínimo
     });
 
-    it("Plano B via Checkout: cancelamento ANTES de 12 meses continua bloqueado no servidor", async () => {
+    it("Plano B via Checkout: cancelamento ANTES de 12 meses é rescisão antecipada (pendente, com multa), nunca imediato", async () => {
       const c = await contratoViaCheckout("MENSAL");
       hoje("2026-09-04");
-      await expect(solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "quero cancelar", api })).rejects.toMatchObject({ codigo: "PRAZO_MINIMO" });
+      await expect(solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "quero cancelar", api })).rejects.toMatchObject({ codigo: "CIENCIA_MULTA_OBRIGATORIA" });
+      const r = await solicitarCancelamento({ assinaturaId: c.assinaturaId, usuarioId: ids.usuarioAdmin, motivo: "quero cancelar", cienteDaMulta: true, api });
+      expect(r).toMatchObject({ pendente: true, efetivadoEm: null, tipo: "RESCISAO_ANTECIPADA" });
+      expect(api.cancelamentos).toEqual([]);
     });
 
     it("conciliação posterior: webhooks perdidos, o pagamento confirmado no Asaas é recuperado e libera o acesso", async () => {
@@ -2018,7 +2134,7 @@ describe("contratação pelo Asaas Checkout hospedado", () => {
       const c = await contratoViaCheckout("ANUAL");
       hoje("2026-03-12");
       expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado!.acesso).toBe("SOMENTE_ASSINATURA");
-      const dono = await prisma.usuario.findUniqueOrThrow({ where: { email: "dono@sysgc.com" } });
+      const dono = await prisma.administradorPlataforma.findUniqueOrThrow({ where: { email: "dono@sysgc.com" } });
       await concederCortesia({ assinaturaId: c.assinaturaId, dias: 3, justificativa: "negociando o pagamento da primeira", adminId: dono.id });
       expect((await persistirAvaliacao(c.assinaturaId, "SISTEMA")).resultado).toMatchObject({ acesso: "LIBERADO", cortesiaVigente: true });
     });

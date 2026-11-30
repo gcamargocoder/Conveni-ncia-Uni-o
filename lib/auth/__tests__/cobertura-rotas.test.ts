@@ -4,6 +4,7 @@ import path from "node:path";
 import { NextRequest } from "next/server";
 import { middleware } from "../../../middleware";
 import { ROTAS_PUBLICAS, rotaPublica } from "../constantes";
+import { rotaDaPlataforma, rotaPublicaDaPlataforma } from "../../plataforma/constantes";
 
 /**
  * Cobertura derivada do código (não de uma lista escrita à mão): se alguém criar uma página, um
@@ -49,7 +50,14 @@ describe("toda página existente: pública só se estiver em ROTAS_PUBLICAS", ()
     if (url === "/") continue; // a home redireciona para /pdv; coberta abaixo
     it(`${url}`, () => {
       const resposta = middleware(req(url));
-      if (rotaPublica(url)) {
+      if (rotaDaPlataforma(url)) {
+        // área da plataforma (SYSGC): barreira própria; só o login é público e o resto vai para /plataforma/login
+        if (rotaPublicaDaPlataforma(url)) expect(resposta.headers.get("location"), `${url} é pública`).toBeNull();
+        else {
+          expect(resposta.status, `${url} deveria exigir login da plataforma`).toBe(307);
+          expect(new URL(resposta.headers.get("location")!).pathname).toBe("/plataforma/login");
+        }
+      } else if (rotaPublica(url)) {
         expect(resposta.headers.get("location"), `${url} é pública`).toBeNull();
       } else {
         expect(resposta.status, `${url} deveria exigir login`).toBe(307);
@@ -61,6 +69,12 @@ describe("toda página existente: pública só se estiver em ROTAS_PUBLICAS", ()
   it("as únicas páginas públicas são as de entrada/recuperação/ativação e a offline", () => {
     const publicas = paginas.map(urlDaPagina).filter((u) => rotaPublica(u)).sort();
     expect(publicas).toEqual([...ROTAS_PUBLICAS].sort());
+  });
+
+  it("a única página pública da plataforma é o login (as demais exigem a sessão da plataforma)", () => {
+    const daPlataforma = paginas.map(urlDaPagina).filter((u) => rotaDaPlataforma(u)).sort();
+    expect(daPlataforma).toEqual(["/plataforma", "/plataforma/login", "/plataforma/senha"]);
+    expect(daPlataforma.filter((u) => rotaPublicaDaPlataforma(u))).toEqual(["/plataforma/login"]);
   });
 
   it("a home e qualquer caminho desconhecido também exigem login", () => {

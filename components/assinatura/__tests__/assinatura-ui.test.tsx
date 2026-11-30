@@ -18,18 +18,12 @@ vi.mock("@/lib/licenca/actions", () => ({
   atualizarSituacaoPagamentoAction: vi.fn(),
   contratarPlanoAction: vi.fn(),
   marcarNotificacoesLidasAction: vi.fn(),
+  cancelarCheckoutAction: vi.fn(),
+  regularizarRecorrenciaAction: vi.fn(),
   renovarContratoAction: vi.fn(),
   retomarIntegracaoAction: vi.fn(),
+  simularCancelamentoAction: vi.fn(),
   solicitarCancelamentoAction: vi.fn(),
-}));
-vi.mock("@/lib/licenca/admin-actions", () => ({
-  aplicarOverrideAction: vi.fn(),
-  aprovarCancelamentoAction: vi.fn(),
-  conciliarAssinaturaAction: vi.fn(),
-  definirPlanoAction: vi.fn(),
-  listarPlataformaAction: vi.fn().mockResolvedValue({ sucesso: false }),
-  removerOverrideAction: vi.fn(),
-  reprocessarEventoAction: vi.fn(),
 }));
 vi.mock("@/components/auth/SessaoProvider", () => ({ useSessao: () => ({ usuario: { nome: "Fulano", papel: ambiente.papel } }) }));
 vi.mock("@/components/auth/BotaoSair", () => ({ BotaoSair: () => null }));
@@ -58,19 +52,20 @@ function painel(extra: Partial<NonNullable<Painel["assinatura"]>> | null, cobran
       extra === null
         ? null
         : {
-            id: "a1", planoCodigo: "ANUAL", planoNome: "Plano anual fechado", tipo: "ANUAL", recorrente: false, prazoMinimoAte: "2027-03-04", podeCancelar: true, valorMensalCentavos: 12000, estado: "ATIVA", acesso: "LIBERADO",
+            id: "a1", planoCodigo: "ANUAL", planoNome: "Plano anual fechado", tipo: "ANUAL", recorrente: false, prazoMinimoAte: "2027-03-04", podeCancelar: true, rescisaoAntecipada: false, arrependimentoAte: null, cancelamento: null, valorMensalCentavos: 12000, estado: "ATIVA", acesso: "LIBERADO",
             mensagem: "Assinatura ativa.", avisoNivel: 0, ciclo: 1, inicio: "2026-03-04", fim: "2027-03-04", proximoVencimento: "2026-09-04",
             parcelasPagas: 5, parcelasPrevistas: 12, parcelasPendentes: 7, diasAtraso: null, diasRestantesParaSuspensao: null, suspensaoEm: null, fimTolerancia: null, cortesiaAte: null, cortesiaVigente: false, cobrancaRecusada: false,
-            avisoRenovacao: false, diasParaFim: 200, podeRenovar: false, cancelamentoSolicitado: false, cancelamentoEfetivoEm: null, integracaoPendente: false, liberadoManualmente: false,
+            avisoRenovacao: false, diasParaFim: 200, podeRenovar: false, cancelamentoSolicitado: false, cancelamentoEfetivoEm: null, integracaoPendente: false, liberadoManualmente: false, recorrenciaInterrompida: null,
             ...extra,
           },
     cobrancas,
     notificacoes,
+    contratosAceitos: [],
     checkout: null,
   };
 }
 const cob = (n: number, situacao: Painel["cobrancas"][number]["situacao"], fatura: string | null = null): Painel["cobrancas"][number] => ({ id: `c${n}`, contrato: 1, numero: n, vencimento: `2026-0${n}-04`, valorCentavos: 12000, situacao, faturaUrl: fatura, pagaEm: null });
-const render = (p: Painel, ehAdmin = true, ehPlataforma = false, retorno: "sucesso" | "cancelado" | "expirado" | null = null) => renderToStaticMarkup(<PainelAssinatura painel={p} ehAdmin={ehAdmin} ehPlataforma={ehPlataforma} retornoCheckout={retorno} />);
+const render = (p: Painel, ehAdmin = true, retorno: "sucesso" | "cancelado" | "expirado" | null = null) => renderToStaticMarkup(<PainelAssinatura painel={p} ehAdmin={ehAdmin} retornoCheckout={retorno} />);
 
 describe("tela Assinatura — o que o cliente vê", () => {
   it("assinatura ativa: plano, valor, situação, datas, próximo vencimento e mensalidades pagas (5 de 12)", () => {
@@ -131,11 +126,32 @@ describe("tela Assinatura — o que o cliente vê", () => {
     expect(html).toContain("R$ 150,00 / mês");
     expect(html).toMatch(/<button[^>]*disabled[^>]*>[^]*?Plano anual/);
   });
-  it("recorrência contínua ANTES do prazo mínimo: sem botão de cancelar e com a data a partir da qual será possível", () => {
-    const html = render(painel({ tipo: "MENSAL", recorrente: true, podeCancelar: false, prazoMinimoAte: "2027-03-04", fim: null, parcelasPrevistas: null, parcelasPendentes: null }));
-    expect(html).not.toContain("Cancelar recorrência");
-    expect(html).not.toContain("Cancelar assinatura");
-    expect(html).toContain("O prazo mínimo de 12 meses vai até 04/03/2027");
+  it("ANTES do compromisso inicial (qualquer plano): o administrador PODE pedir o cancelamento antecipado, e a tela explica a multa de 20% e que nunca é cobrada automaticamente", () => {
+    for (const plano of [{ tipo: "MENSAL", recorrente: true, fim: null, parcelasPrevistas: null, parcelasPendentes: null }, { tipo: "ANUAL", recorrente: false }] as const) {
+      const html = render(painel({ ...plano, podeCancelar: true, rescisaoAntecipada: true, prazoMinimoAte: "2027-03-04" }));
+      expect(html).toContain("Cancelar antes do fim do compromisso");
+      expect(html).toContain("O compromisso inicial de 12 meses vai até 04/03/2027");
+      expect(html).toContain("multa de 20% sobre as mensalidades restantes");
+      expect(html).toContain("nunca cobrada automaticamente");
+    }
+  });
+  it("dentro dos 7 dias: informa o direito de arrependimento (sem multa) com o último dia", () => {
+    const html = render(painel({ tipo: "MENSAL", recorrente: true, podeCancelar: true, rescisaoAntecipada: true, arrependimentoAte: "2026-03-11", fim: null, parcelasPrevistas: null, parcelasPendentes: null }));
+    expect(html).toContain("direito de arrependimento (sem multa) até 11/03/2026");
+  });
+  it("pedido de cancelamento antecipado REGISTRADO: mostra a multa calculada, que não é cobrada automaticamente, e some o botão de pedir de novo", () => {
+    const html = render(painel({ podeCancelar: false, cancelamentoSolicitado: true, cancelamento: { tipo: "RESCISAO_ANTECIPADA", pedidoEm: "2026-08-10T15:00:00.000Z", multaCentavos: 18000, memoria: ["x"], efetivoEm: null } }));
+    expect(html).toContain('data-testid="pedido-cancelamento"');
+    expect(html).toContain("Pedido de cancelamento em análise");
+    expect(html).toContain("R$ 180,00");
+    expect(html).toContain("Ela não é cobrada automaticamente");
+    expect(html).toContain("continuam normais até a decisão");
+    expect(html).not.toContain("Cancelar antes do fim do compromisso");
+  });
+  it("pedido por direito de arrependimento: sem multa", () => {
+    const html = render(painel({ podeCancelar: false, cancelamentoSolicitado: true, cancelamento: { tipo: "ARREPENDIMENTO", pedidoEm: "2026-03-06T15:00:00.000Z", multaCentavos: 0, memoria: [], efetivoEm: null } }));
+    expect(html).toContain("Direito de arrependimento: sem multa.");
+    expect(html).not.toContain("Cancelamento antecipado: multa");
   });
   it("recorrência contínua DEPOIS do prazo mínimo: botão 'Cancelar recorrência' disponível ao administrador", () => {
     const html = render(painel({ tipo: "MENSAL", recorrente: true, podeCancelar: true, fim: null, parcelasPrevistas: null, parcelasPendentes: null }));
@@ -153,7 +169,9 @@ describe("tela Assinatura — o que o cliente vê", () => {
     const html = render(painel({}));
     expect(html).toContain("sempre no dia em que o contrato foi celebrado");
     expect(html).toContain("A primeira mensalidade vence no dia da contratação");
-    expect(html).toContain("sem possibilidade de cancelar a recorrência nesse período");
+    expect(html).toContain("Depois do período mínimo você cancela sem multa");
+    expect(html).toContain("multa de 20% sobre o saldo das mensalidades restantes do período mínimo");
+    expect(html).not.toContain("sem possibilidade de cancelar"); // o resumo não pode contradizer o contrato integral (Cláusula 3)
     expect(html).toContain("renovação nunca é automática");
   });
   it("inadimplência: mostra fim dos 7 dias, cortesia e data efetiva de suspensão; cartão recusado explica que o contrato segue vigente", () => {
@@ -176,14 +194,14 @@ describe("tela Assinatura — o que o cliente vê", () => {
     expect(html).not.toContain("Com 10 dias de atraso");
   });
   it("retorno do Checkout (successUrl) NÃO confirma pagamento: mostra 'em confirmação' e não mostra assinatura ativa", () => {
-    const html = render(painel(null), true, false, "sucesso");
+    const html = render(painel(null), true, "sucesso");
     expect(html).toContain("Pagamento em confirmação");
     expect(html).toContain("ainda NÃO confirma o pagamento");
     expect(html).not.toContain("cartao-situacao");
   });
   it("retorno cancelado e expirado: informam que nada foi contratado nem cobrado", () => {
-    expect(render(painel(null), true, false, "cancelado")).toContain("Nada foi contratado nem cobrado");
-    expect(render(painel(null), true, false, "expirado")).toContain("Nada foi contratado nem cobrado");
+    expect(render(painel(null), true, "cancelado")).toContain("Nada foi contratado nem cobrado");
+    expect(render(painel(null), true, "expirado")).toContain("Nada foi contratado nem cobrado");
   });
   it("checkout aberto: botão para continuar o pagamento no Asaas (sem formulário de cartão) e cancelar; some a escolha de plano", () => {
     const p = { ...painel(null), checkout: { status: "ABERTO" as const, planoCodigo: "MENSAL", link: "https://sandbox.asaas.com/checkoutSession/show/abc", expiraEm: "2026-03-04T16:00:00.000Z" } };
@@ -219,9 +237,12 @@ describe("tela Assinatura — o que o cliente vê", () => {
     expect(html).toContain("e-mail ainda não configurado");
     expect(html).toContain("1 novo(s)");
   });
-  it("link da administração da plataforma só para o administrador da plataforma", () => {
-    expect(render(painel({}), true, false)).not.toContain("/assinatura/plataforma");
-    expect(render(painel({}), true, true)).toContain("/assinatura/plataforma");
+  it("o Portal do Cliente nunca mostra link nem texto da administração da plataforma (nem para o administrador da loja)", () => {
+    for (const ehAdmin of [true, false]) {
+      const html = render(painel({}), ehAdmin);
+      expect(html).not.toContain("/plataforma");
+      expect(html).not.toContain("Administração da plataforma");
+    }
   });
   it("responsiva: histórico em lista no celular e tabela a partir de sm; grade de resumo de 2 colunas", () => {
     const html = render(painel({}, [cob(3, "PAGA")]));
@@ -258,5 +279,29 @@ describe("menu lateral", () => {
     expect(op).toContain("Suporte e contato");
     // a navegação existente não mudou
     for (const t of ["Venda", "Caixa", "Estoque", "Contas a Receber", "Produtos", "Relatórios"]) expect(op).toContain(t);
+  });
+});
+
+describe("recorrência interrompida: botão do Checkout de regularização", () => {
+  const interrompida = { inicio: "2026-03-20", ultimoDia: "2026-03-27", suspensaoEm: "2026-03-28", diasRestantes: 3, vencida: false };
+
+  it("o administrador da loja vê o botão e a explicação (mesmo contrato, sem novas parcelas, acesso só com pagamento confirmado)", () => {
+    const html = render(painel({ recorrenciaInterrompida: interrompida }), true);
+    expect(html).toContain('data-testid="regularizar-recorrencia"');
+    expect(html).toContain("Regularizar com cartão no Asaas");
+    expect(html).toMatch(/mesmo contrato/);
+    expect(html).toMatch(/Não cria outro contrato nem novas parcelas/);
+    expect(html).toMatch(/só volta quando o Asaas confirmar o pagamento/);
+    expect(html).toContain("Prazo para regularizar");
+  });
+
+  it("o operador não vê o botão (só consulta o aviso); sem interrupção nenhum cliente o vê", () => {
+    expect(render(painel({ recorrenciaInterrompida: interrompida }), false)).not.toContain("regularizar-recorrencia");
+    expect(render(painel({ recorrenciaInterrompida: null }), true)).not.toContain("regularizar-recorrencia");
+  });
+
+  it("o botão não pede nem mostra dados de cartão (o cartão é digitado só na página do Asaas)", () => {
+    const html = render(painel({ recorrenciaInterrompida: interrompida }), true);
+    expect(html).not.toMatch(/<input[^>]*(cartao|card|cvv|ccv)/i);
   });
 });

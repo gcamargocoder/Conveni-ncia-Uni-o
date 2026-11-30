@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useState, useTransition } from "react";
-import Link from "next/link";
 import { Alert } from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -17,15 +16,17 @@ import {
   listarPlataformaAction,
   removerOverrideAction,
   reprocessarEventoAction,
-} from "@/lib/licenca/admin-actions";
-import { dataBr, reais, ROTULO_ESTADO } from "./formatacao";
+} from "@/lib/plataforma/assinaturas-actions";
+import { dataBr, reais, ROTULO_ESTADO } from "@/components/assinatura/formatacao";
+import { ContratosPlataforma } from "./ContratosPlataforma";
+import { FinanceiroPlataforma } from "./FinanceiroPlataforma";
 
 type Dados = NonNullable<Awaited<ReturnType<typeof listarPlataformaAction>>>;
 type AcaoModal = { tipo: "SUSPENDER" | "LIBERAR" | "REMOVER" | "CANCELAMENTO" | "CORTESIA"; assinaturaId: string; titulo: string; cobrancaId?: string };
 
 /**
- * Administração da plataforma (proprietário do SaaS). A autorização é do servidor (papel admin + e-mail em
- * PLATAFORMA_ADMIN_EMAILS); esta tela apenas exibe o que o servidor devolve. Toda ação manual pede justificativa.
+ * Administração da plataforma SYSGC (proprietário do SaaS). A autorização é do servidor (sessão da plataforma +
+ * e-mail em PLATAFORMA_ADMIN_EMAILS); esta tela apenas exibe o que o servidor devolve. Não carrega dados operacionais. Toda ação manual pede justificativa.
  */
 export function PlataformaAdmin() {
   const { mostrar } = useToast();
@@ -73,7 +74,7 @@ export function PlataformaAdmin() {
       <header>
         <h1 className="text-2xl font-bold tracking-tight text-slate-900">Administração da plataforma</h1>
         <p className="text-slate-500 text-sm">
-          Clientes, contratos, cobranças e eventos do Asaas. Toda ação manual exige justificativa e fica registrada. <Link href="/assinatura" className="font-semibold text-brand-700">Voltar à Assinatura</Link>
+          Clientes, contratos, cobranças e eventos do Asaas. Toda ação manual exige justificativa e fica registrada.
         </p>
       </header>
 
@@ -156,8 +157,24 @@ export function PlataformaAdmin() {
                   <tr key={a.assinaturaId} className="border-b border-slate-50 align-top">
                     <td className="px-5 py-2 font-medium">
                       {a.organizacao}
-                      {a.cancelamentoSolicitado && <span className="block text-xs text-warning-700">cancelamento solicitado</span>}
+                      {a.cancelamentoSolicitado && (
+                        <span className="block text-xs text-warning-700" data-testid="cancelamento-pendente">
+                          cancelamento solicitado
+                          {a.cancelamentoTipo === "RESCISAO_ANTECIPADA" && ` — rescisão antecipada, multa calculada ${reais(a.cancelamentoMultaCentavos)} (tratar MANUALMENTE; nada é cobrado automaticamente)`}
+                          {a.cancelamentoTipo === "ARREPENDIMENTO" && " — direito de arrependimento (sem multa; restituição legal manual)"}
+                        </span>
+                      )}
                       {a.integracaoPendente && <span className="block text-xs text-warning-700">integração Asaas pendente</span>}
+                      {a.limiteAsaas && (
+                        <span className={`block text-xs ${a.limiteAsaas.status === "NAO_CONFIRMADO" || a.limiteAsaas.status === "PENDENTE" ? "text-warning-700 font-semibold" : "text-slate-500"}`} data-testid="limite-asaas" title={a.limiteAsaas.motivo ?? undefined}>
+                          limite de {a.limiteAsaas.esperado ?? 12} cobranças no Asaas: {a.limiteAsaas.status === "CONFIRMADO" ? "confirmado" : a.limiteAsaas.status === "CORRIGIDO" ? "corrigido e confirmado" : a.limiteAsaas.status === "ENDDATE_CONFIRMADO" ? "término confirmado pelo endDate (maxPayments não legível)" : a.limiteAsaas.status === "NAO_CONFIRMADO" ? "NÃO confirmado" : "aguardando verificação"}
+                        </span>
+                      )}
+                      {a.recorrenciaInterrompida && (
+                        <span className="block text-xs text-danger-700 font-semibold" data-testid="recorrencia-interrompida-plataforma">
+                          recorrência interrompida em {a.recorrenciaInterrompida.inicio.split("-").reverse().join("/")}: {a.recorrenciaInterrompida.vencida ? "prazo vencido" : `suspensão em ${a.recorrenciaInterrompida.suspensaoEm.split("-").reverse().join("/")}`}
+                        </span>
+                      )}
                       {a.override && <span className="block text-xs text-slate-500">ação manual: {a.override}</span>}
                     </td>
                     <td>{a.plano}{a.ciclo && a.ciclo > 1 ? ` (ciclo ${a.ciclo})` : ""}</td>
@@ -188,6 +205,9 @@ export function PlataformaAdmin() {
       )}
 
       {dados?.planos && <Planos planos={dados.planos} onSalvo={carregar} />}
+
+      {dados?.assinaturas && <ContratosPlataforma assinaturas={dados.assinaturas.map((x) => ({ assinaturaId: x.assinaturaId, organizacao: x.organizacao, plano: x.plano }))} />}
+      {dados?.assinaturas && <FinanceiroPlataforma assinaturas={dados.assinaturas.map((x) => ({ assinaturaId: x.assinaturaId, organizacao: x.organizacao, plano: x.plano }))} />}
 
       {dados?.eventos && (
         <Card semPadding className="overflow-x-auto">
