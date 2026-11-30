@@ -391,3 +391,38 @@ describe("service worker: o PDV continua funcionando offline", () => {
     expect(CODIGO).not.toMatch(/indexedDB|IDBFactory|Dexie|deleteDatabase/);
   });
 });
+
+describe("service worker: a área da plataforma (SYSGC) nunca é interceptada nem guardada", () => {
+  const CAMINHOS = ["/plataforma", "/plataforma/login", "/plataforma/senha", "/plataforma/qualquer/coisa", "/api/plataforma/dados"];
+  let rede: { falhar: boolean; respostas: Record<string, Response | (() => Response)> };
+  beforeEach(() => {
+    rede = { falhar: false, respostas: {} };
+  });
+
+  it.each(CAMINHOS)("%s: navegação passa direto para a rede (o service worker não responde) e nada é guardado", async (caminho) => {
+    rede.respostas[caminho] = html("Painel Segredo");
+    const sw = carregarSw(rede);
+    await sw.navegar("/login"); // aguarda a instalação
+    const antes = sw.todasAsChaves();
+    const r = await sw.navegar(caminho);
+    expect(r).toBeUndefined(); // sem respondWith: o navegador vai à rede, sem passar pelo cache
+    expect(sw.todasAsChaves()).toEqual(antes);
+    expect(sw.todasAsChaves().filter((c) => c.includes("plataforma"))).toEqual([]);
+  });
+
+  it.each(CAMINHOS)("%s: nem de um cache já existente nem pela tela offline", async (caminho) => {
+    const sw = carregarSw(rede);
+    await sw.navegar("/login");
+    const antigo = await sw.caches.open("conveniencia-uniao-paginas-v4");
+    await antigo.put(caminho, html("Painel Segredo"));
+    rede.falhar = true;
+    expect(await sw.navegar(caminho)).toBeUndefined();
+  });
+
+  it("requisições não-navegação (RSC, fetch) da plataforma também não são interceptadas", async () => {
+    const sw = carregarSw(rede);
+    await sw.navegar("/login");
+    expect(await sw.pedir("/plataforma", { cabecalhos: { rsc: "1" } })).toBeUndefined();
+    expect(await sw.pedir("/plataforma/logo.png")).toBeUndefined();
+  });
+});

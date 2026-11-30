@@ -207,6 +207,57 @@ Passo a passo seguro:
 
 > Atenção: **a partir desta versão todo acesso exige login.** Antes do passo 4, ninguém consegue entrar no sistema (nem as telas), por desenho.
 
+## Identidade da plataforma (SYSGC)
+
+O **painel administrativo central** da SYSGC (`/plataforma`) tem identidade, senha, sessão e cookie **totalmente separados** dos usuários das conveniências.
+Quem entra no Portal do Cliente (`/login` → PDV, estoque, relatórios, assinatura da própria loja) **nunca** entra no painel, e quem entra no painel **nunca** entra no PDV.
+
+| | Portal do Cliente (conveniência) | Painel da plataforma (SYSGC) |
+|---|---|---|
+| Login | `/login` | `/plataforma/login` |
+| Página inicial | `/pdv` | `/plataforma` |
+| Identidade | tabela `usuarios` (conta única por instalação) | tabela `administradores_plataforma` |
+| Sessão | `sessoes` — 12 h de inatividade, 7 dias no total | `sessoes_plataforma` — **2 h de inatividade, 8 h no total** |
+| Cookie | `sessao` (`__Host-sessao` em produção), SameSite=Lax | `plataforma` (`__Host-plataforma` em produção), **SameSite=Strict**, HttpOnly, Secure em produção |
+| Guardas | `exigirSessao`, `exigirAdmin`, `verificarAcesso` (`lib/auth/servidor.ts`) | `exigirPlataforma`, `verificarAcessoPlataforma` (`lib/plataforma/servidor.ts`) |
+| Limite de tentativas | chaves `login:conta:*` / `login:ip:*` | chaves `plat:login:conta:*` / `plat:login:ip:*` (mais duras: 5 por conta e 10 por IP em 15 min) |
+| Senha | Argon2id, mínimo de 10 caracteres | Argon2id, **mínimo de 14 caracteres** |
+
+**Autorização do painel** (conferida no servidor a CADA requisição, em páginas e Server Actions): administrador **ativo** + sessão **válida** na tabela própria + e-mail presente em `PLATAFORMA_ADMIN_EMAILS`.
+Sem a variável, ninguém acessa — falha fechada. Remover o e-mail da lista tira o acesso na hora, mesmo com sessão aberta.
+
+**Separação** (garantida por testes): o middleware só aceita o cookie da plataforma em `/plataforma` e `/api/plataforma` (o cookie operacional recebe 404; API recebe 401) e só aceita o cookie operacional nas demais rotas;
+as duas sessões vivem em tabelas diferentes, então um token de um lado copiado para o cookie do outro é rejeitado; nada em `lib/plataforma`, `services/plataforma`, `app/plataforma` ou `components/plataforma` importa o guarda, o layout ou os serviços operacionais.
+O layout raiz (`app/layout.tsx`) resolve `/plataforma` **antes** de consultar a sessão da loja, e o painel não monta AppShell, Sidebar, sincronização do PDV, aviso de licença nem botões de PWA. O painel só lê dados de licenciamento (nunca vendas, estoque ou caixa).
+
+**Respostas e cache:** tudo em `/plataforma` responde `Cache-Control: no-store` (middleware e `next.config.ts`), sem `Referer` e com `X-Robots-Tag: noindex`. O service worker **não intercepta** `/plataforma` nem `/api/plataforma`: nada administrativo é guardado ou servido do cache.
+
+**Auditoria** (`auditoria_plataforma`, somente de acréscimo — gatilho no banco recusa UPDATE/DELETE): login ok/falha/bloqueado, logout, sessões revogadas, senha alterada/recuperada, administrador criado/desativado.
+Nunca guarda senha, token, hash nem o e-mail digitado (só um identificador não reversível).
+
+**Revogação:** trocar a senha (tela `/plataforma/senha`), recuperá-la ou desativar o administrador **encerra todas as sessões** dele na mesma transação.
+
+### Criar o primeiro administrador da plataforma
+
+1. Defina `PLATAFORMA_ADMIN_EMAILS` com o e-mail do administrador (**um e-mail diferente do de qualquer usuário de loja**: o script recusa reaproveitar o e-mail de um usuário operacional).
+2. Num **terminal interativo** (o script recusa rodar sem terminal; não existe variável nem argumento para a senha):
+
+   ```bash
+   npm run plataforma:criar -- --email admin@sysgc.com.br --nome "Seu Nome"
+   ```
+
+   O script mostra o banco de destino (sem credenciais), pede a senha (mínimo de 14 caracteres, letras e números) com entrada oculta e confirmação, e recusa se já existir um administrador ativo.
+3. Entre em `/plataforma/login`.
+
+Para **execução local**, aponte `DATABASE_URL` para o banco de desenvolvimento antes de rodar (e confira o destino impresso pelo script). Nunca rode contra o banco de produção a partir de uma máquina de desenvolvimento sem intenção explícita.
+
+**Recuperação (excepcional, acesso perdido):** `npm run plataforma:criar -- --recuperar --email admin@sysgc.com.br` redefine a senha de um administrador **já existente**, reativa-o e encerra as sessões. Não é o procedimento normal; para trocar a senha use a tela "Alterar senha".
+**Desativar:** `npm run plataforma:desativar -- --email admin@sysgc.com.br` (encerra todas as sessões; a linha é mantida para a auditoria).
+
+### Limites desta fase
+
+A Fase 1 separa a **identidade e o acesso** do painel. A hospedagem de **vários clientes no mesmo banco** (Fase 2) ainda **não** existe: vendas, estoque, caixa e demais tabelas operacionais continuam sem `organizacao_id` nem isolamento no banco (RLS), e a conta única por instalação segue valendo. Enquanto isso, trate cada implantação como um único cliente.
+
 ## Testes
 
 ```bash
@@ -216,5 +267,5 @@ npm run test:integracao  # exige TEST_DATABASE_URL (banco descartável terminado
 
 Os testes de integração rodam contra um PostgreSQL real e cobrem login, bloqueio,
 expiração, logout, recuperação (expirado, reutilizado, simultâneo), autorização
-admin/operador/anônimo, último administrador e a fila offline sem sessão. O setup
+admin/operador/anônimo, último administrador e a fila offline sem sessão, além da identidade da plataforma (login, expiração de 2 h/8 h, revogação, auditoria e isolamento cruzado entre as duas sessões). O setup
 **recusa** qualquer banco cujo nome não termine em `_test`.

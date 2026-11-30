@@ -39,6 +39,16 @@ export const OFFLINE_MAXIMO_MS =
 /** Rotas que não exigem sessão. Todo o resto exige. */
 export const ROTAS_PUBLICAS = ["/login", "/recuperar-senha", "/redefinir-senha", "/offline", "/configurar-conta", "/ativar-conta"];
 
+/**
+ * Endpoints de API que se autenticam SOZINHOS (não por cookie): hoje só o webhook do Asaas, que valida o cabeçalho
+ * `asaas-access-token`. Caminho EXATO, sem prefixos: qualquer outro /api/* continua exigindo sessão (401).
+ */
+export const ROTAS_API_PUBLICAS = ["/api/webhooks/asaas"];
+
+export function rotaApiPublica(pathname: string): boolean {
+  return ROTAS_API_PUBLICAS.includes(pathname);
+}
+
 export function rotaPublica(pathname: string): boolean {
   return ROTAS_PUBLICAS.some((r) => pathname === r || pathname.startsWith(`${r}/`));
 }

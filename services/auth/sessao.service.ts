@@ -1,4 +1,5 @@
 import { prisma } from "../prisma/client";
+import { emailPertenceAPlataforma } from "./identidade";
 import { gerarToken, hashToken } from "@/lib/auth/token";
 import {
   SESSAO_ABSOLUTA_MS,
@@ -57,7 +58,7 @@ export async function validarSessao(
   if (!sessao) return null;
 
   const expirada = sessao.expira_em <= agora || sessao.expira_absoluta_em <= agora;
-  if (expirada || !sessao.usuario.ativo) {
+  if (expirada || !sessao.usuario.ativo || (await emailPertenceAPlataforma(sessao.usuario.email))) {
     await prisma.sessao.deleteMany({ where: { id: sessao.id } });
     return null;
   }

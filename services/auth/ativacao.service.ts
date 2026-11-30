@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { prisma } from "../prisma/client";
+import { emailPertenceAPlataforma } from "./identidade";
 import { bloqueioRestante, limparChave, registrarFalha } from "./limitador.store";
 import { urlBase } from "./auth.service";
 import {
@@ -190,6 +191,7 @@ export async function confirmarAtivacao(
       token && token.length <= 200 ? await tx.ativacaoInicial.findUnique({ where: { token_hash: hashToken(token) } }) : null;
     if (!pedido || pedido.usado_em || pedido.expira_em <= agora) return { ok: false, motivo: "token_invalido" };
 
+    if (await emailPertenceAPlataforma(pedido.email, tx)) return { ok: false, motivo: "token_invalido" };
     await tx.usuario.create({
       data: { email: pedido.email, nome: pedido.nome, senha_hash: pedido.senha_hash, papel: "admin", senha_alterada_em: agora },
     });

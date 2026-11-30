@@ -47,6 +47,7 @@ import {
 import { obterEstoqueLocalPorProduto } from "@/services/offline/estoque-local.service";
 import { registrarEventoAuditoriaLocal } from "@/services/offline/auditoria-local.service";
 import { validarPinParaVenda } from "@/services/offline/pin-venda.service";
+import { licencaSuspensaLocal } from "@/services/offline/licenca-local.service";
 import type { ClienteLocal } from "@/services/offline/db";
 import { FormaPagamento, ProdutoParaVenda } from "@/types/venda";
 import { VendaCompleta } from "@/services/vendas.service";
@@ -80,6 +81,7 @@ export function PDVClient() {
   const [descontoItemId, setDescontoItemId] = useState<string | null>(null);
   const [editandoDescontoVenda, setEditandoDescontoVenda] = useState(false);
   const [confirmandoRemocaoDescontos, setConfirmandoRemocaoDescontos] = useState(false);
+  const [licencaSuspensa, setLicencaSuspensa] = useState(false);
   const carregouCarrinhoInicial = useRef(false);
   const { mostrar } = useToast();
   const estadoCaixa = useCaixaLocal();
@@ -112,6 +114,14 @@ export function PDVClient() {
       }
       carregouCarrinhoInicial.current = true;
     });
+  }, []);
+
+  // Licença suspensa (marcador gravado pelo servidor/worker): este aparelho para de aceitar vendas NOVAS.
+  // As vendas já pendentes na fila ficam intactas e seguem sozinhas após a regularização.
+  useEffect(() => {
+    void licencaSuspensaLocal().then(setLicencaSuspensa);
+    const timer = window.setInterval(() => void licencaSuspensaLocal().then(setLicencaSuspensa), 15000);
+    return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -191,6 +201,9 @@ export function PDVClient() {
   }
 
   async function finalizarComPin(pin: string) {
+    if (await licencaSuspensaLocal()) {
+      throw new Error("Assinatura suspensa: novas vendas estão bloqueadas. Regularize na tela Assinatura. As vendas pendentes ficam preservadas.");
+    }
     if (fiadoSemCliente) {
       throw new Error("Selecione um cliente cadastrado antes de finalizar uma venda fiado.");
     }
@@ -352,6 +365,15 @@ export function PDVClient() {
         <h1 className="text-2xl font-bold tracking-tight text-slate-900">Venda</h1>
         <p className="text-slate-500 text-sm">Realizar venda</p>
       </header>
+
+      {licencaSuspensa && (
+        <Alert variante="danger" titulo="Assinatura suspensa" className="mb-4">
+          Novas vendas estão bloqueadas neste aparelho. As vendas já registradas continuam guardadas e serão enviadas depois da regularização.{" "}
+          <Link href="/assinatura" className="underline font-semibold">
+            Ir para Assinatura
+          </Link>
+        </Alert>
+      )}
 
       {estadoCaixa.carregando ? null : caixaBloqueado ? (
         <Alert variante="warning" titulo={caixaAberto ? "Caixa em conflito" : "Caixa fechado"} className="mb-4">
@@ -545,7 +567,7 @@ export function PDVClient() {
             <Button
               tamanho="lg"
               larguraTotal
-              disabled={carrinho.length === 0 || fiadoSemCliente || caixaBloqueado || pagamentoInvalido || descontoInvalido}
+              disabled={carrinho.length === 0 || fiadoSemCliente || caixaBloqueado || pagamentoInvalido || descontoInvalido || licencaSuspensa}
               onClick={() => setPedindoPin(true)}
             >
               Finalizar venda

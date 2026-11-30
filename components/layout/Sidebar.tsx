@@ -25,6 +25,7 @@ import {
   UserCog,
   ClipboardCheck,
   LifeBuoy,
+  BadgeCheck,
   WalletCards,
   Landmark,
   ChevronLeft,
@@ -88,7 +89,11 @@ const GRUPOS: GrupoMenu[] = [
   {
     // Institucional: visível para todos os perfis (a página só tem os contatos da SYSGC).
     rotulo: "Ajuda",
-    itens: [{ href: SYSGC.supportPath, titulo: "Suporte e contato", icone: LifeBuoy, cor: "text-sky-600" }],
+    itens: [
+      // Assinatura: só administradores da loja veem o item (o operador, se for redirecionado, vê a tela em modo leitura).
+      { href: "/assinatura", titulo: "Assinatura", icone: BadgeCheck, cor: "text-emerald-600", somenteAdmin: true },
+      { href: SYSGC.supportPath, titulo: "Suporte e contato", icone: LifeBuoy, cor: "text-sky-600" },
+    ],
   },
 ];
 

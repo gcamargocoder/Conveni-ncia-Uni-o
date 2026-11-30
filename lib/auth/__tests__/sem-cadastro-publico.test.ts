@@ -64,8 +64,12 @@ describe("não existe cadastro público", () => {
     expect(exportadas).toEqual(["confirmarAtivacaoAction", "solicitarAtivacaoAction", "validarTokenAtivacaoAction"]);
   });
 
-  it("não há rotas de API (route.ts) que pudessem criar contas", () => {
-    expect(arquivos("app").filter((f) => /route\.(ts|js)$/.test(f))).toEqual([]);
+  it("a única rota de API (route.ts) é o webhook do Asaas e ela não cria nem altera contas de usuário", () => {
+    const rotas = arquivos("app").filter((f) => /route\.(ts|js)$/.test(f)).map((f) => f.split("\\").join("/"));
+    expect(rotas).toHaveLength(1);
+    expect(rotas[0]).toMatch(/app\/api\/webhooks\/asaas\/route\.ts$/);
+    const fonte = ler("app/api/webhooks/asaas/route.ts") + ler("services/licenca/webhook.service.ts") + ler("services/licenca/pagamentos.ts");
+    expect(fonte).not.toMatch(/usuario\.(create|update|upsert)|prisma\.usuario|senha_hash|sessao\.(create|update)/);
   });
 
   it("a tela Usuários não cria contas: sem ação, sem serviço, sem formulário", () => {

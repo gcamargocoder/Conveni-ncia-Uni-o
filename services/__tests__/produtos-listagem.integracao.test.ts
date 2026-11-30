@@ -35,11 +35,20 @@ describe("listarProdutosParaTela", () => {
   it("o teto da tela é 3.000", () => expect(LIMITE_TELA_PRODUTOS).toBe(3000));
 
   it("catálogo menor que o limite: devolve tudo, em ordem alfabética, e total igual", async () => {
-    await criar(["Café", "Biscoito", "Água"]);
+    await criar(["Cafe", "Biscoito", "Agua"]); // sem acento: a mesma ordem em QUALQUER collation do PostgreSQL
     const r = await listarProdutosParaTela(10);
     expect(r.total).toBe(3);
-    expect(r.produtos).toHaveLength(3);
-    expect(r.produtos.map((p) => p.nome)).toEqual([...r.produtos.map((p) => p.nome)].sort());
+    expect(r.produtos.map((p) => p.nome)).toEqual(["Agua", "Biscoito", "Cafe"]);
+  });
+
+  it("nomes com acento: a ordem é a do banco (a tela não reordena em JS) e não perde nenhum item", async () => {
+    // A ordem de "Água" depende da collation do servidor (glibc en_US: junto do A; musl/Alpine ou "C": depois do Z), então
+    // o teste não fixa a posição — compara com o ORDER BY do próprio banco e confere que o serviço não reordena.
+    await criar(["Café", "Biscoito", "Água"]);
+    const r = await listarProdutosParaTela(10);
+    const doBanco = await prisma.$queryRaw<{ nome: string }[]>`SELECT nome FROM produtos WHERE deleted_at IS NULL ORDER BY nome ASC`;
+    expect(r.produtos.map((p) => p.nome)).toEqual(doBanco.map((x) => x.nome));
+    expect([...r.produtos.map((p) => p.nome)].sort()).toEqual(["Biscoito", "Café", "Água"]);
   });
 
   it("acima do limite: carrega só `limite`, mas o total é o cadastrado (a tela avisa quantos ficaram de fora)", async () => {

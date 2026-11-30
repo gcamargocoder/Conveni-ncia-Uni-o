@@ -34,7 +34,16 @@ const ACTIONS_PUBLICAS = new Set([
   "lib/auth/ativacao-actions.ts:solicitarAtivacaoAction",
   "lib/auth/ativacao-actions.ts:confirmarAtivacaoAction",
   "lib/auth/ativacao-actions.ts:validarTokenAtivacaoAction",
+  // login e logout da PLATAFORMA: públicos por natureza (só mexem no cookie da própria plataforma)
+  "lib/plataforma/sessao-actions.ts:loginPlataformaAction",
+  "lib/plataforma/sessao-actions.ts:logoutPlataformaAction",
 ]);
+
+/**
+ * Server Actions da PLATAFORMA (lib/plataforma/*) usam EXCLUSIVAMENTE o guarda da plataforma. O guarda operacional
+ * (`verificarAcesso`) não vale ali: uma sessão de conveniência jamais autoriza uma ação administrativa.
+ */
+const ehDaPlataforma = (chave: string) => chave.startsWith("lib/plataforma/");
 
 describe("toda Server Action verifica o acesso", () => {
   const arquivos = [
@@ -58,10 +67,13 @@ describe("toda Server Action verifica o acesso", () => {
 
       it(`${chave}`, () => {
         if (ACTIONS_PUBLICAS.has(chave)) return;
-        expect(corpo, `${chave} não chama verificarAcesso()`).toMatch(/verificarAcesso\(/);
+        const guarda = ehDaPlataforma(chave) ? "verificarAcessoPlataforma" : "verificarAcesso";
+        expect(corpo, `${chave} não chama ${guarda}()`).toContain(`${guarda}(`);
+        if (ehDaPlataforma(chave)) expect(corpo, `${chave} não pode depender do guarda operacional`).not.toMatch(/verificarAcesso\(/);
+        else expect(corpo, `${chave} (operacional) não pode usar o guarda da plataforma`).not.toContain("verificarAcessoPlataforma(");
         // a verificação deve vir ANTES de qualquer acesso a dados
-        const posGuarda = corpo.indexOf("verificarAcesso(");
-        const posDados = corpo.search(/await (?!verificarAcesso)\w+\(/);
+        const posGuarda = corpo.indexOf(`${guarda}(`);
+        const posDados = corpo.search(new RegExp(`await (?!${guarda})\\w+\\(`));
         expect(posGuarda).toBeGreaterThanOrEqual(0);
         if (posDados >= 0) expect(posGuarda).toBeLessThanOrEqual(posDados);
       });
@@ -86,9 +98,12 @@ const PAGINAS_SEM_GUARDA: Record<string, string> = {
   "app/configurar-conta/page.tsx": "pública (só abre com ATIVACAO_INICIAL_CODIGO e sem nenhum usuário)",
   "app/ativar-conta/page.tsx": "pública (valida o token; só com fluxo aberto)",
   "app/offline/page.tsx": "pública: fallback do service worker, sem dados",
+  "app/plataforma/login/page.tsx": "pública: login da plataforma (não carrega dado algum; redireciona quem já tem sessão da plataforma)",
   "app/page.tsx": "apenas redireciona para /pdv (protegido)",
   "app/(dashboard)/sincronizacao/page.tsx": 'página de cliente; protegida pelo layout "app/(dashboard)/sincronizacao/layout.tsx"',
 };
+
+const PAGINAS_PERMITIDAS_SUSPENSA = new Set(["app/assinatura/page.tsx", "app/assinatura/plataforma/page.tsx", "app/suporte/page.tsx"]);
 
 describe("toda página privada exige sessão no servidor", () => {
   const paginas = listar(path.join(RAIZ, "app"), (a) => /[\\/]page\.tsx$/.test(a));
@@ -101,11 +116,24 @@ describe("toda página privada exige sessão no servidor", () => {
     const rel = relativo(pagina);
     it(rel, () => {
       if (rel in PAGINAS_SEM_GUARDA) return;
-      expect(fs.readFileSync(pagina, "utf8"), `${rel} não chama exigirSessao()/exigirAdmin()`).toMatch(
-        /await (exigirSessao|exigirAdmin)\(\)/
-      );
+      const fonte = fs.readFileSync(pagina, "utf8");
+      if (rel.startsWith("app/plataforma/")) {
+        // área da plataforma: só o guarda da plataforma; os guardas operacionais não valem ali
+        expect(fonte, `${rel} não chama exigirPlataforma()`).toMatch(/await exigirPlataforma\(/);
+        expect(fonte, `${rel} não pode usar guarda operacional`).not.toMatch(/exigirSessao|exigirAdmin/);
+        return;
+      }
+      expect(fonte, `${rel} não chama exigirSessao()/exigirAdmin()`).toMatch(/await (exigirSessao|exigirAdmin)\(/);
+      // Só estas páginas continuam acessíveis com a assinatura SUSPENSA; qualquer outra com a opção quebra o teste.
+      if (!PAGINAS_PERMITIDAS_SUSPENSA.has(rel)) expect(fonte, `${rel} não pode usar permitirSuspensa`).not.toContain("permitirSuspensa");
     });
   }
+
+  it("as páginas liberadas na suspensão são exatamente Assinatura, área da plataforma e Suporte", () => {
+    for (const rel of PAGINAS_PERMITIDAS_SUSPENSA) {
+      expect(fs.readFileSync(path.join(RAIZ, rel), "utf8"), rel).toContain("permitirSuspensa: true");
+    }
+  });
 
   it("a página de sincronização (cliente) é protegida por um layout de servidor", () => {
     const layout = fs.readFileSync(path.join(RAIZ, "app/(dashboard)/sincronizacao/layout.tsx"), "utf8");

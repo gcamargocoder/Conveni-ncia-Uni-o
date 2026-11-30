@@ -57,6 +57,8 @@ export interface ResultadoSincronizarCaixa {
   erro?: string;
   /** Sessão expirada: a operação continua na fila local. */
   requerLogin?: boolean;
+  /** Licença suspensa: a operação continua PENDENTE na fila e segue depois da regularização. */
+  licencaSuspensa?: boolean;
   /** Depende de outra operação ainda não sincronizada (ex.: abertura): tentar de novo, sem contar falha. */
   aguardando?: boolean;
   /** O servidor não aplicou, mas PRESERVOU a operação para tratamento explícito do administrador. */
@@ -68,7 +70,10 @@ export interface ResultadoSincronizarCaixa {
 
 export async function sincronizarOperacaoCaixaAction(op: OperacaoCaixa): Promise<ResultadoSincronizarCaixa> {
   const acesso = await verificarAcesso();
-  if (!acesso.ok) return { sucesso: false, erro: acesso.erro, requerLogin: true };
+  if (!acesso.ok) {
+    const licenca = acesso.codigo === "LICENCA_SUSPENSA";
+    return { sucesso: false, erro: acesso.erro, requerLogin: !licenca, licencaSuspensa: licenca };
+  }
 
   if (!op || !uuidOk(op.id) || !uuidOk(op.funcionario_id) || !textoLimpo(op.dispositivo, 80) || !origemOk(op.origem)) {
     return { sucesso: false, erro: "Operação de caixa inválida." };

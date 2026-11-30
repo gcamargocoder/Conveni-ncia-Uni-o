@@ -41,6 +41,8 @@ export interface ResultadoSincronizarVenda {
   erro?: string;
   /** A sessão do usuário expirou: a venda continua na fila local e será reenviada após novo login. */
   requerLogin?: boolean;
+  /** Licença suspensa: a venda continua PENDENTE na fila (nunca é descartada) e segue sozinha depois da regularização. */
+  licencaSuspensa?: boolean;
   retida?: DestinoRetido;
   /** O caixa da venda ainda não foi sincronizado: a venda segue pendente e é reenviada depois (sem contar falha). */
   aguardandoCaixa?: boolean;
@@ -53,7 +55,10 @@ export async function sincronizarVendaAction(
   payload: PayloadVendaFila
 ): Promise<ResultadoSincronizarVenda> {
   const acesso = await verificarAcesso();
-  if (!acesso.ok) return { sucesso: false, erro: acesso.erro, requerLogin: true };
+  if (!acesso.ok) {
+    const licenca = acesso.codigo === "LICENCA_SUSPENSA";
+    return { sucesso: false, erro: acesso.erro, requerLogin: !licenca, licencaSuspensa: licenca };
+  }
 
   try {
     const resultado = await processarVendaRecebida(id, payload, acesso.sessao.usuario.id);

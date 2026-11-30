@@ -31,6 +31,15 @@ const nextConfig: NextConfig = {
         source: "/(login|recuperar-senha)",
         headers: [{ key: "Cache-Control", value: "no-store" }],
       },
+      // Área da plataforma (SYSGC): nunca em cache, sem Referer e fora de buscadores. Vale para /plataforma e subcaminhos.
+      {
+        source: "/plataforma/:path*",
+        headers: [
+          { key: "Cache-Control", value: "no-store" },
+          { key: "Referrer-Policy", value: "no-referrer" },
+          { key: "X-Robots-Tag", value: "noindex, nofollow" },
+        ],
+      },
       {
         source: "/(redefinir-senha|ativar-conta|configurar-conta)",
         headers: [
