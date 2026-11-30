@@ -1,5 +1,6 @@
 import { prisma } from "../prisma/client";
 import { criarSessao } from "./sessao.service";
+import { emailPertenceAPlataforma } from "./identidade";
 import { bloqueioRestante, devolverTentativa, limparChave, limparExpirados, reservarTentativa } from "./limitador.store";
 import { normalizarIp } from "@/lib/auth/ip";
 import {
@@ -70,14 +71,17 @@ export async function autenticar(
       ? await prisma.usuario.findUnique({ where: { email } })
       : null;
 
+  // Identidade da PLATAFORMA nunca autentica como operacional (resposta idêntica a credenciais inválidas).
+  const eDaPlataforma = usuario ? await emailPertenceAPlataforma(usuario.email) : false;
+
   let senhaConfere = false;
-  if (usuario && usuario.ativo) {
+  if (usuario && usuario.ativo && !eDaPlataforma) {
     senhaConfere = await verificarSenha(entrada.senha, usuario.senha_hash);
   } else {
     await gastarTempoDeVerificacao(entrada.senha.slice(0, SENHA_TAMANHO_MAXIMO));
   }
 
-  if (!usuario || !usuario.ativo || !senhaConfere) {
+  if (!usuario || !usuario.ativo || eDaPlataforma || !senhaConfere) {
     return { ok: false, motivo: "credenciais" }; // a tentativa já está contada
   }
 
@@ -176,7 +180,7 @@ export async function solicitarRecuperacao(
   if (!reservaIp.permitida || !reservaConta.permitida) return { envio: null };
 
   const usuario = await prisma.usuario.findUnique({ where: { email } });
-  if (!usuario || !usuario.ativo) return { envio: null };
+  if (!usuario || !usuario.ativo || (await emailPertenceAPlataforma(usuario.email))) return { envio: null };
 
   const envio = emitirRecuperacao(usuario, enviar, agora).catch((e) => {
     console.error(`[auth] falha ao emitir recuperação: ${(e as Error).name}`);
@@ -191,7 +195,7 @@ async function buscarTokenValido(token: string, agora: Date) {
     where: { token_hash: hashToken(token) },
     include: { usuario: true },
   });
-  if (!registro || registro.usado_em || registro.expira_em <= agora || !registro.usuario.ativo) return null;
+  if (!registro || registro.usado_em || registro.expira_em <= agora || !registro.usuario.ativo || (await emailPertenceAPlataforma(registro.usuario.email))) return null;
   return registro;
 }
 

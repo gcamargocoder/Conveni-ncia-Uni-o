@@ -1,12 +1,12 @@
 "use server";
 
 import { verificarAcesso, obterIp } from "@/lib/auth/servidor";
-import { ehAdminPlataforma } from "@/lib/licenca/config";
 import { prisma } from "@/services/prisma/client";
 import { obterPainel, type PainelAssinatura } from "@/services/licenca/painel.service";
 import { organizacaoAtualOuCriar, organizacaoDaInstalacao } from "@/services/licenca/avaliacao.service";
-import { integrarContrato, LicencaErro, renovarContrato, solicitarCancelamento } from "@/services/licenca/contratacao.service";
+import { demonstrarCancelamento, integrarContrato, LicencaErro, renovarContrato, solicitarCancelamento, type DemonstrativoCancelamento } from "@/services/licenca/contratacao.service";
 import { cancelarCheckoutDoCliente, iniciarCheckout } from "@/services/licenca/checkout.service";
+import { iniciarCheckoutRegularizacao } from "@/services/licenca/regularizacao-checkout.service";
 import { conciliarAssinatura } from "@/services/licenca/conciliacao.service";
 import { criarAsaasApi } from "@/services/licenca/asaas.client";
 
@@ -27,11 +27,17 @@ function erroSeguro(e: unknown, acao: string): string {
   return "Não foi possível concluir a operação. Tente novamente em instantes ou fale com o suporte.";
 }
 
-export async function obterPainelAssinaturaAction(): Promise<{ sucesso: boolean; erro?: string; painel?: PainelAssinatura; ehAdmin?: boolean; ehPlataforma?: boolean }> {
+/** Avisos financeiros da recorrência (prazo de regularização, suspensão): só o administrador da loja os lê; o operador não os recebe. */
+const TIPOS_FINANCEIROS_PRIVADOS = new Set(["REGULARIZACAO_RECORRENCIA", "SUSPENSAO_RECORRENCIA", "RECORRENCIA_REGULARIZADA"]);
+
+export async function obterPainelAssinaturaAction(): Promise<{ sucesso: boolean; erro?: string; painel?: PainelAssinatura; ehAdmin?: boolean }> {
   const acesso = await verificarAcesso("usuario", { licenca: "isento" });
   if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
   try {
-    return { sucesso: true, painel: await obterPainel(), ehAdmin: acesso.sessao.usuario.papel === "admin", ehPlataforma: ehAdminPlataforma(acesso.sessao.usuario) };
+    const ehAdmin = acesso.sessao.usuario.papel === "admin";
+    const painel = await obterPainel();
+    if (!ehAdmin) painel.notificacoes = painel.notificacoes.filter((n) => !TIPOS_FINANCEIROS_PRIVADOS.has(n.tipo));
+    return { sucesso: true, painel, ehAdmin };
   } catch (e) {
     return { sucesso: false, erro: erroSeguro(e, "painel") };
   }
@@ -39,36 +45,54 @@ export async function obterPainelAssinaturaAction(): Promise<{ sucesso: boolean;
 
 export interface EntradaContratarAction {
   planoCodigo: "ANUAL" | "MENSAL";
-  nome: string;
-  documento: string;
-  email?: string;
-  aceiteCondicoes: boolean;
+  /**
+   * Id do ACEITE do contrato (registrado antes por aceitarContratoAction). É a única coisa que libera o Checkout: nome,
+   * documento e e-mail do contratante vêm do aceite gravado, não desta chamada.
+   */
+  aceiteId: string;
 }
 
 /**
  * Inicia a contratação pelo Asaas Checkout hospedado e devolve o link para onde o navegador deve ir. NÃO cria contrato nem
  * libera nada: o contrato nasce quando o Asaas cria a assinatura, e o acesso só muda por confirmação de cobrança.
- * Plano, valor e identificadores são decididos aqui, no servidor; o navegador só escolhe o código do plano.
+ * Plano, valor e identificadores são decididos aqui, no servidor; o navegador só informa o código do plano e o id do aceite.
+ * Sem um ACEITE DO CONTRATO válido (registrado antes, no servidor, pelo mesmo usuário) o Asaas nunca é chamado.
  */
 export async function contratarPlanoAction(entrada: EntradaContratarAction): Promise<ResultadoLicenca & { checkoutUrl?: string; reaproveitado?: boolean }> {
   const acesso = await verificarAcesso("admin", { licenca: "isento" });
   if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
   if (!entrada || (entrada.planoCodigo !== "ANUAL" && entrada.planoCodigo !== "MENSAL")) return { sucesso: false, erro: "Escolha um plano." };
-  if (entrada.aceiteCondicoes !== true) return { sucesso: false, erro: "É preciso aceitar as condições contratuais para contratar." };
+  if (typeof entrada.aceiteId !== "string" || entrada.aceiteId.length === 0) return { sucesso: false, erro: "É preciso ler e aceitar o contrato para contratar." };
   try {
     const org = await organizacaoAtualOuCriar();
     const r = await iniciarCheckout({
       organizacaoId: org.id,
       planoCodigo: entrada.planoCodigo,
-      nome: String(entrada.nome ?? ""),
-      documento: String(entrada.documento ?? ""),
-      email: entrada.email ? String(entrada.email) : null,
+      aceiteId: entrada.aceiteId,
       usuarioId: acesso.sessao.usuario.id,
       ip: await obterIp(),
     });
     return { sucesso: true, checkoutUrl: r.link, reaproveitado: r.reaproveitado };
   } catch (e) {
     return { sucesso: false, erro: erroSeguro(e, "contratar") };
+  }
+}
+
+/**
+ * Regulariza a recorrência interrompida: Checkout hospedado para uma NOVA cobrança recorrente ligada ao contrato que já existe. Não cria
+ * contrato nem parcela, não exige novo aceite e usa o cliente do Asaas já ligado (nunca duplica o cadastro). O pagamento só regulariza
+ * quando o Asaas confirmar a cobrança.
+ */
+export async function regularizarRecorrenciaAction(): Promise<ResultadoLicenca & { checkoutUrl?: string; reaproveitado?: boolean }> {
+  const acesso = await verificarAcesso("admin", { licenca: "isento" });
+  if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
+  try {
+    const org = await organizacaoDaInstalacao();
+    if (!org) return { sucesso: false, erro: "Organização não encontrada." };
+    const r = await iniciarCheckoutRegularizacao({ organizacaoId: org.id, usuarioId: acesso.sessao.usuario.id });
+    return { sucesso: true, checkoutUrl: r.link, reaproveitado: r.reaproveitado };
+  } catch (e) {
+    return { sucesso: false, erro: erroSeguro(e, "regularizar recorrência") };
   }
 }
 
@@ -101,32 +125,68 @@ export async function retomarIntegracaoAction(): Promise<ResultadoLicenca> {
   }
 }
 
-export async function renovarContratoAction(aceiteRenovacao: boolean): Promise<ResultadoLicenca> {
+export async function renovarContratoAction(aceiteId: string): Promise<ResultadoLicenca> {
   const acesso = await verificarAcesso("admin", { licenca: "isento" });
   if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
-  if (aceiteRenovacao !== true) return { sucesso: false, erro: "A renovação precisa do seu aceite explícito." };
+  if (typeof aceiteId !== "string" || aceiteId.length === 0) return { sucesso: false, erro: "A renovação precisa do aceite do contrato." };
   try {
     const org = await organizacaoDaInstalacao();
     const a = org ? await prisma.assinatura.findFirst({ where: { organizacao_id: org.id }, orderBy: { created_at: "desc" } }) : null;
     if (!a) return { sucesso: false, erro: "Assinatura não encontrada." };
-    await renovarContrato({ assinaturaId: a.id, usuarioId: acesso.sessao.usuario.id, ip: await obterIp() });
+    await renovarContrato({ assinaturaId: a.id, usuarioId: acesso.sessao.usuario.id, ip: await obterIp(), aceiteId });
     return { sucesso: true };
   } catch (e) {
     return { sucesso: false, erro: erroSeguro(e, "renovar") };
   }
 }
 
-export async function solicitarCancelamentoAction(motivo: string): Promise<ResultadoLicenca & { efetivadoEm?: string | null }> {
+export interface ResultadoCancelamentoAction extends ResultadoLicenca {
+  /** Plano B depois dos 12 meses: dia em que o acesso termina. Nos demais casos o pedido fica PENDENTE (null). */
+  efetivadoEm?: string | null;
+  pendente?: boolean;
+  tipo?: string;
+  multaCentavos?: number;
+  /** Clique duplicado: o pedido já existia e nada novo foi gravado. */
+  repetido?: boolean;
+  /** Demonstrativo da multa (passo a passo) para a tela. */
+  memoria?: string[];
+}
+
+/**
+ * Pedido de cancelamento (qualquer plano). Antes dos 12 meses é rescisão antecipada: exige `cienteDaMulta` (o cliente viu o
+ * demonstrativo) e fica PENDENTE de tratamento da SYSGC; `tipo: "ARREPENDIMENTO"` é o direito legal (sem multa). Nada é cobrado.
+ */
+export async function solicitarCancelamentoAction(motivo: string, opcoes: { tipo?: "RESCISAO_ANTECIPADA" | "ARREPENDIMENTO"; cienteDaMulta?: boolean } = {}): Promise<ResultadoCancelamentoAction> {
   const acesso = await verificarAcesso("admin", { licenca: "isento" });
   if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
   try {
     const org = await organizacaoDaInstalacao();
     const a = org ? await prisma.assinatura.findFirst({ where: { organizacao_id: org.id }, orderBy: { created_at: "desc" } }) : null;
     if (!a) return { sucesso: false, erro: "Assinatura não encontrada." };
-    const r = await solicitarCancelamento({ assinaturaId: a.id, usuarioId: acesso.sessao.usuario.id, motivo: String(motivo ?? "") });
-    return { sucesso: true, efetivadoEm: r.efetivadoEm };
+    const r = await solicitarCancelamento({
+      assinaturaId: a.id,
+      usuarioId: acesso.sessao.usuario.id,
+      motivo: String(motivo ?? ""),
+      tipo: opcoes?.tipo,
+      cienteDaMulta: opcoes?.cienteDaMulta === true,
+    });
+    return { sucesso: true, efetivadoEm: r.efetivadoEm, pendente: r.pendente, tipo: r.tipo, multaCentavos: r.multaCentavos, repetido: r.repetido, memoria: r.demonstrativo?.memoria };
   } catch (e) {
     return { sucesso: false, erro: erroSeguro(e, "cancelar") };
+  }
+}
+
+/** Demonstrativo do cancelamento de HOJE (multa de 20%, prazo mínimo, arrependimento), sem gravar nada. */
+export async function simularCancelamentoAction(): Promise<ResultadoLicenca & { demonstrativo?: DemonstrativoCancelamento }> {
+  const acesso = await verificarAcesso("admin", { licenca: "isento" });
+  if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
+  try {
+    const org = await organizacaoDaInstalacao();
+    const a = org ? await prisma.assinatura.findFirst({ where: { organizacao_id: org.id }, orderBy: { created_at: "desc" } }) : null;
+    if (!a) return { sucesso: false, erro: "Assinatura não encontrada." };
+    return { sucesso: true, demonstrativo: await demonstrarCancelamento({ assinaturaId: a.id }) };
+  } catch (e) {
+    return { sucesso: false, erro: erroSeguro(e, "simular cancelamento") };
   }
 }
 

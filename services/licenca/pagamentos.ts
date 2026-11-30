@@ -3,6 +3,7 @@ import { centavosDoValor, type AcaoCobranca } from "@/lib/licenca/asaas-eventos"
 import { somarMeses } from "@/lib/licenca/cronograma";
 import { iso, paraDate, travarAssinatura, criarNotificacoes, registrarHistorico } from "./nucleo";
 import { prisma } from "../prisma/client";
+import { regularizarInterrupcao } from "./regularizacao.service";
 
 /**
  * Aplica o retrato de UM pagamento do Asaas (vindo de webhook ou de conciliação) na cobrança interna, de forma
@@ -55,6 +56,11 @@ export async function aplicarPagamento(pag: PagamentoRecebido, acao: AcaoCobranc
       ? await prisma.contrato.findUnique({ where: { asaas_subscription_id: pag.subscription } })
       : null;
   if (!contrato) return { resultado: "IGNORADO", detalhe: "pagamento de uma assinatura que não é nossa" };
+  // Cobrança de uma assinatura criada por REGULARIZAÇÃO: casa com as parcelas devidas EM ORDEM (nunca por data) e não mexe no vencimento
+  // original da parcela (a dívida e a data de vencimento do contrato não mudam por causa da nova recorrência).
+  const regularizacao = pag.subscription
+    ? (await prisma.contratoAssinaturaAsaas.findFirst({ where: { asaas_subscription_id: pag.subscription, contrato_id: contrato.id, origem: "REGULARIZACAO", estado: "VIVA" }, select: { id: true } })) !== null
+    : false;
 
   return prisma.$transaction(async (tx): Promise<ResultadoAplicacao> => {
     await travarAssinatura(tx, contrato.assinatura_id);
@@ -62,10 +68,11 @@ export async function aplicarPagamento(pag: PagamentoRecebido, acao: AcaoCobranc
     const cobrancas = await tx.cobranca.findMany({ where: { contrato_id: contrato.id }, orderBy: { numero_parcela: "asc" } });
 
     // 2) Qual parcela? (a) vínculo já feito; (b) mesmo vencimento ainda sem vínculo; (c) a primeira sem vínculo; (d) nova parcela.
-    let cob =
-      cobrancas.find((c) => c.asaas_payment_id === pag.id) ??
-      (pag.dueDate ? cobrancas.find((c) => !c.asaas_payment_id && iso(c.vencimento) === pag.dueDate) : undefined) ??
-      cobrancas.find((c) => !c.asaas_payment_id && c.status === "PENDENTE");
+    let cob = regularizacao
+      ? (cobrancas.find((c) => c.asaas_payment_id === pag.id) ?? cobrancas.find((c) => !c.asaas_payment_id && c.status !== "CONFIRMADA" && c.status !== "CANCELADA"))
+      : (cobrancas.find((c) => c.asaas_payment_id === pag.id) ??
+        (pag.dueDate ? cobrancas.find((c) => !c.asaas_payment_id && iso(c.vencimento) === pag.dueDate) : undefined) ??
+        cobrancas.find((c) => !c.asaas_payment_id && c.status === "PENDENTE"));
 
     const valorCentavos = centavosDoValor(pag.value);
     if (!cob) {
@@ -100,10 +107,11 @@ export async function aplicarPagamento(pag: PagamentoRecebido, acao: AcaoCobranc
     }
     if (pag.invoiceUrl) dados.fatura_url = pag.invoiceUrl;
     // Pagamento ainda não vinculado: o vencimento do Asaas é a verdade.
-    if (!cob.asaas_payment_id && pag.dueDate && iso(cob.vencimento) !== pag.dueDate) dados.vencimento = paraDate(pag.dueDate);
+    if (!regularizacao && !cob.asaas_payment_id && pag.dueDate && iso(cob.vencimento) !== pag.dueDate) dados.vencimento = paraDate(pag.dueDate);
 
     const ajusteVencimento = dados.vencimento ? { de: iso(cob.vencimento), para: pag.dueDate } : null;
     let confirmouAgora = false;
+    let statusMantido = false;
     if (acao.tipo === "STATUS") {
       if (acao.status === "CONFIRMADA") {
         if (valorCentavos !== cob.valor_centavos) {
@@ -114,6 +122,9 @@ export async function aplicarPagamento(pag: PagamentoRecebido, acao: AcaoCobranc
         confirmouAgora = cob.status !== "CONFIRMADA";
         dados.status = "CONFIRMADA";
         dados.paga_em = cob.paga_em ?? (pag.paymentDate ? paraDate(pag.paymentDate) : instante);
+      } else if (acao.status === "CANCELADA" && cob.status !== "CONFIRMADA" && (await tx.licencaInterrupcao.count({ where: { contrato_id: contrato.id, estado: "ABERTA" } })) > 0) {
+        // A cobrança foi REMOVIDA no Asaas junto com a recorrência interrompida: a parcela continua devida (não vira "cancelada").
+        statusMantido = true;
       } else {
         dados.status = acao.status;
         if (cob.status === "CONFIRMADA") dados.paga_em = null;
@@ -137,6 +148,8 @@ export async function aplicarPagamento(pag: PagamentoRecebido, acao: AcaoCobranc
     }
 
     if (confirmouAgora) {
+      // Pagamento confirmado durante a regularização da recorrência interrompida: regulariza (e o acesso volta pela avaliação).
+      await regularizarInterrupcao(tx, { contratoId: contrato.id, motivo: `pagamento da parcela ${cob.numero_parcela} confirmado pelo Asaas`, agora: instante });
       const assinatura = await tx.assinatura.findUniqueOrThrow({ where: { id: assinaturaId } });
       await criarNotificacoes(tx, { assinatura }, [
         {
@@ -156,6 +169,6 @@ export async function aplicarPagamento(pag: PagamentoRecebido, acao: AcaoCobranc
         });
       }
     }
-    return { resultado: "APLICADO", detalhe: acao.tipo === "STATUS" ? `cobrança ${cob.numero_parcela} → ${dados.status}` : "dados da cobrança atualizados", assinaturaId, cobrancaId: cob.id };
+    return { resultado: "APLICADO", detalhe: statusMantido ? `cobrança ${cob.numero_parcela} removida no Asaas com a recorrência: continua devida` : acao.tipo === "STATUS" ? `cobrança ${cob.numero_parcela} → ${dados.status}` : "dados da cobrança atualizados", assinaturaId, cobrancaId: cob.id };
   });
 }

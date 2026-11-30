@@ -101,10 +101,31 @@ export interface EntradaPolitica {
    * true = conciliação bem-sucedida recente; false = há vínculo com o Asaas e a conciliação falhou/está vencida.
    */
   conciliacaoRecente?: boolean | null;
+  /**
+   * Recorrência interrompida no Asaas e ainda não regularizada (prazo de regularização de 7 dias corridos). `inicio` é o dia civil da
+   * interrupção; `ultimoDia` = inicio + 7 (último dia liberado). Só endurece: nunca quita nem libera ninguém.
+   */
+  interrupcao?: { id: string; inicio: string; ultimoDia: string } | null;
   config?: Partial<ConfigPolitica>;
 }
 
 export type NivelAviso = 0 | 1 | 2 | 3;
+
+/** Situação do prazo de regularização da recorrência interrompida (presente só enquanto a interrupção está ABERTA). */
+export interface InterrupcaoAvaliada {
+  id: string;
+  inicio: string;
+  ultimoDia: string;
+  /** Primeiro dia de suspensão por esta interrupção (ultimoDia + 1). */
+  suspensaoEm: string;
+  /** Dia civil da avaliação (America/Sao_Paulo). */
+  hoje: string;
+  /** Dias corridos desde a interrupção (0 = o próprio dia). */
+  dia: number;
+  /** Dias até a suspensão (1 = suspende amanhã); 0 quando o prazo já venceu. */
+  diasRestantes: number;
+  vencida: boolean;
+}
 
 export interface ResultadoPolitica {
   estado: EstadoLicenca;
@@ -135,6 +156,7 @@ export interface ResultadoPolitica {
   liberadoManualmente: boolean;
   suspensoManualmente: boolean;
   cancelamentoAgendado: boolean;
+  interrupcao: InterrupcaoAvaliada | null;
   mensagem: string;
 }
 
@@ -159,6 +181,61 @@ function resultadoBase(e: EntradaPolitica, cfg: ConfigPolitica) {
 }
 
 export function avaliarLicenca(e: EntradaPolitica): ResultadoPolitica {
+  return aplicarInterrupcao(avaliarBase(e), e);
+}
+
+/**
+ * Recorrência interrompida: soma um SEGUNDO motivo de suspensão (o prazo de 7 dias da interrupção) ao da inadimplência. Vale a data
+ * mais próxima das duas. Nunca atenua um estado pior (suspensa, cancelada, encerrada, suspensa pela administração) e nunca remove
+ * a liberação manual da administração. Com a verificação no Asaas indisponível, a suspensão é adiada (falha de comunicação ≠ dívida).
+ */
+function aplicarInterrupcao(r: ResultadoPolitica, e: EntradaPolitica): ResultadoPolitica {
+  const i = e.interrupcao;
+  if (!i) return r;
+  const suspensaoI = somarDiasIso(i.ultimoDia, 1);
+  const dia = Math.max(diferencaDias(i.inicio, e.hoje), 0);
+  const vencida = e.hoje > i.ultimoDia;
+  const info: InterrupcaoAvaliada = { id: i.id, inicio: i.inicio, ultimoDia: i.ultimoDia, suspensaoEm: suspensaoI, hoje: e.hoje, dia, diasRestantes: vencida ? 0 : diferencaDias(e.hoje, suspensaoI), vencida };
+  const comInfo = { ...r, interrupcao: info };
+  if (r.estado === "CANCELADA" || r.estado === "ENCERRADA" || r.suspensoManualmente || r.liberadoManualmente || r.acesso === "SOMENTE_ASSINATURA") return comInfo;
+  // A decisão da administração (suspender ou liberar temporariamente) vale também para a suspensão que vem da interrupção.
+
+  // Data efetiva de suspensão: a mais próxima entre a da interrupção e a da inadimplência (se houver).
+  const suspensaoEm = r.suspensaoEm && r.suspensaoEm < suspensaoI ? r.suspensaoEm : suspensaoI;
+  const porInterrupcao = suspensaoEm === suspensaoI;
+  if (e.hoje >= suspensaoEm) {
+    if (e.conciliacaoRecente === false) {
+      return { ...comInfo, estado: "EM_TOLERANCIA", acesso: "LIBERADO", avisoNivel: 2, suspensaoEm, fimTolerancia: i.ultimoDia, diasRestantesParaSuspensao: 0, suspensaoAdiadaPorVerificacao: true, mensagem: "Estamos confirmando a situação da sua cobrança junto ao banco. O acesso segue liberado enquanto isso." };
+    }
+    return aplicarOverride(
+      {
+        ...comInfo,
+        estado: "SUSPENSA",
+        acesso: "SOMENTE_ASSINATURA",
+        avisoNivel: 3,
+        suspensaoEm,
+        fimTolerancia: i.ultimoDia,
+        diasRestantesParaSuspensao: 0,
+        mensagem: porInterrupcao ? "Acesso suspenso: a cobrança recorrente foi interrompida e não foi regularizada no prazo. Regularize para voltar a usar o sistema." : r.mensagem,
+      },
+      e
+    );
+  }
+  // Ainda no prazo: se a inadimplência já deu um aviso/estado com data mais próxima, ele prevalece; senão vale o prazo da interrupção.
+  if (!porInterrupcao) return comInfo;
+  const restantes = diferencaDias(e.hoje, suspensaoI);
+  return {
+    ...comInfo,
+    estado: "EM_TOLERANCIA",
+    avisoNivel: 2,
+    suspensaoEm: suspensaoI,
+    fimTolerancia: i.ultimoDia,
+    diasRestantesParaSuspensao: restantes,
+    mensagem: `A cobrança recorrente da assinatura foi interrompida. O acesso segue liberado até ${dataBR(i.ultimoDia)} e será suspenso em ${dataBR(suspensaoI)} se a situação não for regularizada.`,
+  };
+}
+
+function avaliarBase(e: EntradaPolitica): ResultadoPolitica {
   const cfg: ConfigPolitica = { ...CONFIG_PADRAO, ...(e.config ?? {}) };
   const b = resultadoBase(e, cfg);
 
@@ -192,6 +269,7 @@ export function avaliarLicenca(e: EntradaPolitica): ResultadoPolitica {
     ...comum,
     liberadoManualmente: false,
     suspensoManualmente: false,
+    interrupcao: null,
     mensagem,
   });
 

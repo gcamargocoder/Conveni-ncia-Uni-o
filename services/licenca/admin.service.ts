@@ -246,7 +246,17 @@ export interface LinhaAssinaturaPlataforma {
   fimContrato: string | null;
   override: string | null;
   cancelamentoSolicitado: boolean;
+  /** Tipo do pedido e multa calculada (informativa: a SYSGC a trata MANUALMENTE; o sistema nunca a cobra). */
+  cancelamentoTipo: string | null;
+  cancelamentoMultaCentavos: number;
   integracaoPendente: boolean;
+  /**
+   * Limite de cobranças do Plano A no Asaas (maxPayments = 12): CONFIRMADO/CORRIGIDO só depois de reconsultar o Asaas; NAO_CONFIRMADO exige
+   * atenção. Confirmar o limite NÃO prova que o Asaas não gerará a 13ª cobrança (ver SANDBOX_ASAAS.md). null = não se aplica (Plano B).
+   */
+  limiteAsaas: null | { status: string; esperado: number | null; valor: number | null; verificadoEm: string | null; motivo: string | null };
+  /** Recorrência interrompida no Asaas ainda não regularizada (prazo de 7 dias corridos), ou null. */
+  recorrenciaInterrompida: null | { inicio: string; ultimoDia: string; suspensaoEm: string; vencida: boolean };
   /** Parcela vencida e não paga (inadimplência), com os quatro marcos de data; null se não há atraso. */
   inadimplencia: Inadimplencia | null;
 }
@@ -294,7 +304,8 @@ export async function listarAssinaturasPlataforma(agora: Date = new Date()): Pro
     const cob = r?.cobrancaEmAbertoId ? ctx.cobrancas.find((c) => c.id === r.cobrancaEmAbertoId) : undefined;
     if (r && cob && r.diasAtraso !== null && r.fimTolerancia && r.estado !== "ENCERRADA") {
       const ids = ctx.cortesias.filter((c) => c.cobranca_id === cob.id);
-      const nomes = new Map((await prisma.usuario.findMany({ where: { id: { in: [...new Set(ids.map((c) => c.concedida_por))] } }, select: { id: true, nome: true } })).map((u) => [u.id, u.nome]));
+      // Quem concede é SEMPRE um administrador da plataforma (tabela própria); o painel não lê usuários das conveniências.
+      const nomes = new Map((await prisma.administradorPlataforma.findMany({ where: { id: { in: [...new Set(ids.map((c) => c.concedida_por))] } }, select: { id: true, nome: true } })).map((u) => [u.id, u.nome]));
       inadimplencia = {
         cobrancaId: cob.id,
         parcela: cob.numero_parcela,
@@ -332,7 +343,13 @@ export async function listarAssinaturasPlataforma(agora: Date = new Date()): Pro
       fimContrato: av.contrato?.fim ? iso(av.contrato.fim) : null,
       override: a.override_estado,
       cancelamentoSolicitado: Boolean(a.cancelamento_pedido_em),
+      cancelamentoTipo: a.cancelamento_tipo,
+      cancelamentoMultaCentavos: a.cancelamento_multa_centavos ?? 0,
       integracaoPendente: ctx.contratos.some((c) => c.status !== "CANCELADO" && !c.asaas_subscription_id),
+      limiteAsaas: av.contrato && av.contrato.parcelas_previstas !== null && av.contrato.limite_asaas_status !== "NAO_APLICAVEL"
+        ? { status: av.contrato.limite_asaas_status, esperado: av.contrato.limite_asaas_esperado, valor: av.contrato.limite_asaas_valor, verificadoEm: av.contrato.limite_asaas_verificado_em?.toISOString() ?? null, motivo: av.contrato.limite_asaas_motivo }
+        : null,
+      recorrenciaInterrompida: r?.interrupcao ? { inicio: r.interrupcao.inicio, ultimoDia: r.interrupcao.ultimoDia, suspensaoEm: r.interrupcao.suspensaoEm, vencida: r.interrupcao.vencida } : null,
       inadimplencia,
     });
   }

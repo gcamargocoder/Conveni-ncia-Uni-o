@@ -17,6 +17,7 @@
  */
 import { perguntar } from "./perguntar";
 import { prisma } from "../services/prisma/client";
+import { emailPertenceAPlataforma, MENSAGEM_EMAIL_DA_PLATAFORMA } from "../services/auth/identidade";
 import { emailValido, gerarHashSenha, normalizarEmail, validarPoliticaSenha } from "../lib/auth/senha";
 
 function argumento(nome: string): string | undefined {
@@ -52,6 +53,7 @@ async function principal() {
   if (erros.length > 0) throw new Error(erros.join(" "));
 
   const senha_hash = await gerarHashSenha(senha);
+  if (await emailPertenceAPlataforma(email)) throw new Error(MENSAGEM_EMAIL_DA_PLATAFORMA);
   const existente = await prisma.usuario.findUnique({ where: { email } });
 
   if (existente) {

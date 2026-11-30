@@ -6,6 +6,7 @@ import { acaoDoEventoDeCobranca, instanteDoEvento, validarCorpoWebhook, type Eve
 import { aplicarPagamento, lerPagamento } from "./pagamentos";
 import { persistirAvaliacao, registrarHistorico } from "./nucleo";
 import { haCheckoutPendente, tratarEventoDeCheckout, vincularAssinaturaDoCheckout } from "./checkout.service";
+import { registrarInterrupcao } from "./regularizacao.service";
 import type { AsaasApi } from "./asaas.client";
 
 /** Dependências injetáveis (testes): o cliente do Asaas usado para resolver a que contratação uma assinatura pertence. */
@@ -172,17 +173,31 @@ async function tratarEvento(evento: EventoAsaasBruto, instante: Date, opcoes: Op
   if (evento.event === "SUBSCRIPTION_DELETED" || evento.event === "SUBSCRIPTION_INACTIVATED") {
     const subId = typeof evento.subscription?.id === "string" ? evento.subscription.id : null;
     const contrato = subId ? await prisma.contrato.findUnique({ where: { asaas_subscription_id: subId }, include: { assinatura: true } }) : null;
-    if (!contrato) return { status: "IGNORADO", detalhe: "assinatura que não é nossa" };
-    // Encerrada no Asaas: nenhuma cobrança futura será gerada. Não muda o acesso; sinaliza ao administrador.
-    await registrarHistorico(prisma, {
-      assinaturaId: contrato.assinatura_id,
-      organizacaoId: contrato.assinatura.organizacao_id,
-      tipo: "ACAO",
-      origem: "WEBHOOK",
-      acao: "ASSINATURA_ENCERRADA_NO_ASAAS",
-      motivo: `${evento.event}: o Asaas não gerará novas cobranças para este contrato`,
+    if (!contrato) {
+      // Assinatura que o contrato já teve e que foi substituída por uma regularização: o eco tardio não reabre interrupção nenhuma.
+      const antiga = subId ? await prisma.contratoAssinaturaAsaas.findUnique({ where: { asaas_subscription_id: subId }, select: { estado: true } }) : null;
+      return { status: "IGNORADO", detalhe: antiga?.estado === "SUBSTITUIDA" ? "assinatura anterior já substituída por regularização" : "assinatura que não é nossa" };
+    }
+    // Encerrada no Asaas: nenhuma cobrança futura será gerada. Não suspende na hora e não quita nem cancela nada; o histórico registra o
+    // evento e, se o encerramento NÃO foi nosso, começa o prazo de regularização de 7 dias corridos (avisos diários e suspensão ao fim).
+    // Idempotente: um evento repetido (ou DELETED seguido de INACTIVATED) não duplica o histórico nem a interrupção.
+    // (trava por assinatura+tipo de evento: eventos simultâneos não passam juntos pela verificação)
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`encerrada:${subId}:${evento.event}`}, 0))`;
+      const jaRegistrado = await tx.licencaHistorico.count({ where: { assinatura_id: contrato.assinatura_id, acao: "ASSINATURA_ENCERRADA_NO_ASAAS", motivo: { startsWith: `${evento.event}:` }, detalhes: { path: ["asaasSubscriptionId"], equals: subId as string } } });
+      if (jaRegistrado > 0) return;
+      await registrarHistorico(tx, {
+        assinaturaId: contrato.assinatura_id,
+        organizacaoId: contrato.assinatura.organizacao_id,
+        tipo: "ACAO",
+        origem: "WEBHOOK",
+        acao: "ASSINATURA_ENCERRADA_NO_ASAAS",
+        motivo: `${evento.event}: o Asaas não gerará novas cobranças para este contrato`,
+        detalhes: { asaasSubscriptionId: subId as string },
+      });
     });
-    return { status: "PROCESSADO", detalhe: null };
+    const r = await registrarInterrupcao({ subscriptionId: subId as string, origem: "WEBHOOK", evento: evento.event, instante });
+    return { status: "PROCESSADO", detalhe: r.resultado === "ABERTA" ? r.detalhe : r.resultado === "JA_EXISTIA" ? null : `sem prazo de regularização: ${r.detalhe}` };
   }
 
   return { status: "IGNORADO", detalhe: "evento sem efeito sobre o licenciamento" };

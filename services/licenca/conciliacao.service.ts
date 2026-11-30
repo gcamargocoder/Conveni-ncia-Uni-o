@@ -3,6 +3,8 @@ import { acaoDoEventoDeCobranca, statusInternoDoPagamento } from "@/lib/licenca/
 import { AsaasErro, criarAsaasApi, type AsaasApi, type PagamentoAsaasApi } from "./asaas.client";
 import { aplicarPagamento, lerPagamento } from "./pagamentos";
 import { persistirAvaliacao, registrarHistorico } from "./nucleo";
+import { aplicavel, garantirLimiteDoContrato, INTERVALO_REVERIFICACAO_LIMITE_MS, type StatusLimite } from "./limite-asaas.service";
+import { regularizarInterrupcao, registrarInterrupcao } from "./regularizacao.service";
 
 /**
  * Conciliação: consulta o Asaas (GET /subscriptions/{id}/payments) e alinha as cobranças internas, recuperando
@@ -10,7 +12,9 @@ import { persistirAvaliacao, registrarHistorico } from "./nucleo";
  *  - falha de comunicação NUNCA altera estado nem vira inadimplência (só deixa de contar como "verificação recente");
  *  - só o sucesso registra `conciliada_ok_em`;
  *  - contratos cancelados não são "ressuscitados";
- *  - cobrança além do limite do contrato anual faz a assinatura remota ser cancelada (nunca cobrar a 13ª parcela).
+ *  - cobrança além do limite do contrato anual faz a assinatura remota ser cancelada (nunca cobrar a 13ª parcela);
+ *  - assinatura removida/inativada no Asaas sem cancelamento nosso abre o prazo de regularização de 7 dias; se voltar a ficar ativa, regulariza;
+ *  - o limite de 12 cobranças do Plano A (maxPayments) é verificado/corrigido enquanto não estiver confirmado.
  */
 
 export interface ResultadoConciliacao {
@@ -57,6 +61,8 @@ export async function conciliarAssinatura(assinaturaId: string, api: AsaasApi = 
         const r = await aplicarPagamento(pag, interno ? { tipo: "STATUS", status: interno } : { tipo: "SO_ATUALIZAR" }, agora);
         if (r.resultado === "APLICADO") aplicados++;
       }
+      await verificarRecorrenciaRemota(api, contrato, agora);
+      await verificarLimiteSeNecessario(api, contrato, agora);
     }
   } catch (e) {
     const erro = e instanceof AsaasErro ? e : null;
@@ -71,7 +77,32 @@ export async function conciliarAssinatura(assinaturaId: string, api: AsaasApi = 
   return { ok: true, aplicados };
 }
 
+/** Falha aqui NUNCA derruba a conciliação (é uma verificação extra, repetida na próxima). */
+async function verificarRecorrenciaRemota(api: AsaasApi, contrato: { id: string; asaas_subscription_id: string | null }, agora: Date): Promise<void> {
+  const subscriptionId = contrato.asaas_subscription_id;
+  if (!subscriptionId) return;
+  try {
+    const det = await api.obterAssinatura(subscriptionId);
+    if (det.deleted === true || det.status === "INACTIVE") {
+      await registrarInterrupcao({ subscriptionId, origem: "CONCILIACAO", evento: det.deleted === true ? "SUBSCRIPTION_DELETED (conciliação)" : "SUBSCRIPTION_INACTIVATED (conciliação)", instante: agora, agora });
+    } else if (det.status === "ACTIVE") {
+      await prisma.$transaction((tx) => regularizarInterrupcao(tx, { contratoId: contrato.id, motivo: "a assinatura voltou a ficar ativa no Asaas", agora }));
+    }
+  } catch {
+    /* a próxima conciliação tenta de novo */
+  }
+}
+
+async function verificarLimiteSeNecessario(api: AsaasApi, contrato: Parameters<typeof aplicavel>[0] & { id: string; limite_asaas_status: string; limite_asaas_verificado_em: Date | null }, agora: Date): Promise<void> {
+  if (!aplicavel(contrato)) return;
+  if (!(["PENDENTE", "NAO_CONFIRMADO"] as StatusLimite[]).includes(contrato.limite_asaas_status as StatusLimite)) return;
+  if (contrato.limite_asaas_verificado_em && agora.getTime() - contrato.limite_asaas_verificado_em.getTime() < INTERVALO_REVERIFICACAO_LIMITE_MS) return;
+  await garantirLimiteDoContrato(contrato.id, { api, agora }).catch(() => undefined);
+}
+
 async function cancelarRemoto(api: AsaasApi, subscriptionId: string): Promise<void> {
+  // Marca ANTES de cancelar: o eco SUBSCRIPTION_DELETED do Asaas não pode ser tratado como interrupção da recorrência.
+  await prisma.contrato.updateMany({ where: { asaas_subscription_id: subscriptionId, asaas_encerrada_por_nos_em: null }, data: { asaas_encerrada_por_nos_em: new Date() } });
   try {
     await api.cancelarAssinatura(subscriptionId);
   } catch (e) {

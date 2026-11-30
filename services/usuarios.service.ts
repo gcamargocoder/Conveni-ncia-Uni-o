@@ -1,4 +1,5 @@
 import { prisma } from "./prisma/client";
+import { emailPertenceAPlataforma, MENSAGEM_EMAIL_DA_PLATAFORMA } from "./auth/identidade";
 import { emitirRecuperacao } from "./auth/auth.service";
 import { revogarSessoesDoUsuario } from "./auth/sessao.service";
 import { PapelUsuario } from "@/lib/auth/constantes";
@@ -84,6 +85,7 @@ async function alterarComGuardaDeAdmin(
       }
     }
 
+    if (novoAtivo && !alvo.ativo && (await emailPertenceAPlataforma(alvo.email, tx))) throw new ErroUsuario(MENSAGEM_EMAIL_DA_PLATAFORMA);
     await tx.usuario.update({ where: { id: alvoId }, data: { ativo: novoAtivo, papel: novoPapel } });
     if (!novoAtivo || novoPapel !== alvo.papel) {
       // desativação ou troca de papel encerra as sessões na hora

@@ -1,5 +1,5 @@
 import { Prisma } from "@prisma/client";
-import type { Assinatura, Cobranca, Contrato, LicencaCortesia, Plano } from "@prisma/client";
+import type { Assinatura, Cobranca, Contrato, LicencaCortesia, LicencaInterrupcao, Plano } from "@prisma/client";
 import { prisma } from "../prisma/client";
 import { hojeLocal } from "@/lib/utils/fuso";
 import { avaliarLicenca, type EntradaPolitica, type ResultadoPolitica, type ConfigPolitica } from "@/lib/licenca/politica";
@@ -20,6 +20,8 @@ export interface ContextoLicenca {
   contratos: Contrato[];
   cobrancas: Cobranca[];
   cortesias: LicencaCortesia[];
+  /** Interrupções da recorrência no Asaas desta assinatura (a política só considera as ABERTAS do contrato vigente). */
+  interrupcoes: LicencaInterrupcao[];
 }
 
 const ENCERRADOS = ["CANCELADA", "ENCERRADA"];
@@ -36,13 +38,14 @@ export async function carregarContexto(c: Cliente, organizacaoId: string): Promi
 export async function carregarContextoDaAssinatura(c: Cliente, assinaturaId: string): Promise<ContextoLicenca | null> {
   const assinatura = await c.assinatura.findUnique({ where: { id: assinaturaId }, include: { plano: true } });
   if (!assinatura) return null;
-  const [contratos, cobrancas, cortesias] = await Promise.all([
+  const [contratos, cobrancas, cortesias, interrupcoes] = await Promise.all([
     c.contrato.findMany({ where: { assinatura_id: assinaturaId }, orderBy: { ciclo_numero: "asc" } }),
     c.cobranca.findMany({ where: { assinatura_id: assinaturaId }, orderBy: [{ vencimento: "asc" }, { numero_parcela: "asc" }] }),
     c.licencaCortesia.findMany({ where: { assinatura_id: assinaturaId }, orderBy: { created_at: "asc" } }),
+    c.licencaInterrupcao.findMany({ where: { assinatura_id: assinaturaId }, orderBy: { created_at: "asc" } }),
   ]);
   const { plano, ...resto } = assinatura;
-  return { assinatura: resto as Assinatura, plano, contratos, cobrancas, cortesias };
+  return { assinatura: resto as Assinatura, plano, contratos, cobrancas, cortesias, interrupcoes };
 }
 
 /** Contrato em vigor hoje: o de maior ciclo que já começou; senão o primeiro (ainda por começar). */
@@ -77,6 +80,7 @@ export function montarEntrada(ctx: ContextoLicenca, hoje: string, agora: Date): 
     a.override_estado === "SUSPENSA" || a.override_estado === "LIBERADA"
       ? { estado: a.override_estado as "SUSPENSA" | "LIBERADA", ate: a.override_ate ? iso(a.override_ate) : null }
       : null;
+  const aberta = ctx.interrupcoes.find((i) => i.contrato_id === contrato.id && i.estado === "ABERTA") ?? null;
   const entrada: EntradaPolitica = {
     hoje,
     contrato: {
@@ -94,6 +98,7 @@ export function montarEntrada(ctx: ContextoLicenca, hoje: string, agora: Date): 
     override,
     cortesias: ctx.cortesias.map((x) => ({ cobranca_id: x.cobranca_id, limite: iso(x.limite_resultante) })),
     conciliacaoRecente: conciliacaoRecente(ctx, agora),
+    interrupcao: aberta ? { id: aberta.id, inicio: iso(aberta.inicio), ultimoDia: iso(aberta.ultimo_dia) } : null,
     config: configDoPlano(ctx.plano),
   };
   return { entrada, contrato };
@@ -233,7 +238,7 @@ export async function persistirAvaliacao(assinaturaId: string, origem: OrigemHis
         ]);
       }
     }
-    const org = r.cobrancaEmAbertoId ? await tx.organizacao.findUnique({ where: { id: ctx.assinatura.organizacao_id }, select: { nome: true } }) : null;
+    const org = r.cobrancaEmAbertoId || r.interrupcao ? await tx.organizacao.findUnique({ where: { id: ctx.assinatura.organizacao_id }, select: { nome: true } }) : null;
     await criarNotificacoes(tx, ctx, notificacoesDevidas(r, contextoNotificacao(ctx, av.contrato, r, org?.nome)));
     return { ...av, contexto: (await carregarContextoDaAssinatura(tx, assinaturaId))! };
   });

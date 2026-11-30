@@ -2,11 +2,13 @@ import { prisma } from "../prisma/client";
 import { licenciamentoAtivo, configAsaas } from "@/lib/licenca/config";
 import { checkoutEmAndamento } from "./checkout.service";
 import { reprocessarEventosComErro } from "./webhook.service";
-import { diferencaDias } from "@/lib/licenca/cronograma";
+import { diferencaDias, somarDiasIso } from "@/lib/licenca/cronograma";
+import { dentroDoArrependimento, DIAS_ARREPENDIMENTO } from "@/lib/contrato/regras";
 import { CONFIG_PADRAO } from "@/lib/licenca/politica";
 import { prazoMinimoAte, prazoMinimoCumprido, ROTULO_PLANO, rotuloDoPlano } from "@/lib/licenca/contrato";
 import { avaliarOrganizacao, organizacaoDaInstalacao } from "./avaliacao.service";
 import { iso } from "./nucleo";
+import { listarAceitesDaOrganizacao, type AceiteResumo } from "./aceite.service";
 
 /** DTO serializável da tela Assinatura (nenhum segredo, nenhum id do Asaas além do que o cliente precisa ver). */
 
@@ -57,8 +59,17 @@ export interface PainelAssinatura {
     recorrente: boolean;
     /** Fim do prazo mínimo de 12 meses (âncora + 12 meses). */
     prazoMinimoAte: string;
-    /** O cliente pode cancelar agora? (Plano B só depois do prazo mínimo; Plano A só gera pedido analisado.) */
+    /**
+     * O cliente pode PEDIR o cancelamento agora? Nos DOIS planos, a qualquer momento enquanto a assinatura vigora e não há pedido:
+     * antes dos 12 meses é rescisão antecipada (multa de 20% calculada e informada, nunca cobrada automaticamente).
+     */
     podeCancelar: boolean;
+    /** true = o compromisso inicial de 12 meses ainda não terminou (o pedido de cancelamento seria rescisão antecipada). */
+    rescisaoAntecipada: boolean;
+    /** Último dia do direito de arrependimento (7 dias da contratação), se ainda estiver dentro do prazo; senão null. */
+    arrependimentoAte: string | null;
+    /** Pedido de cancelamento registrado (tipo, multa calculada no pedido, demonstrativo) ou null. */
+    cancelamento: null | { tipo: string | null; pedidoEm: string; multaCentavos: number; memoria: string[]; efetivoEm: string | null };
     valorMensalCentavos: number;
     estado: string;
     acesso: string;
@@ -88,9 +99,13 @@ export interface PainelAssinatura {
     cancelamentoEfetivoEm: string | null;
     integracaoPendente: boolean;
     liberadoManualmente: boolean;
+    /** Recorrência interrompida no Asaas e ainda não regularizada (prazo de 7 dias corridos), ou null. */
+    recorrenciaInterrompida: null | { inicio: string; ultimoDia: string; suspensaoEm: string; diasRestantes: number; vencida: boolean };
   };
   cobrancas: CobrancaPainel[];
   notificacoes: NotificacaoPainel[];
+  /** Contratos aceitos desta organização (o mais recente é o vigente; os demais, o histórico). Sem o texto integral. */
+  contratosAceitos: AceiteResumo[];
   /** Contratação pelo Checkout do Asaas em andamento (ainda NÃO é pagamento nem contrato). */
   checkout: { status: "ABERTO" | "INCERTO" | "PAGO" | "CRIANDO"; planoCodigo: string; link: string | null; expiraEm: string } | null;
 }
@@ -116,9 +131,11 @@ export async function obterPainel(): Promise<PainelAssinatura> {
     assinatura: null,
     cobrancas: [],
     notificacoes: [],
+    contratosAceitos: [],
     checkout: null,
   };
   if (!org) return base;
+  base.contratosAceitos = await listarAceitesDaOrganizacao(org.id);
 
   // Contratação por Checkout em andamento: encerra abandonos e retoma eventos que falharam por indisponibilidade do Asaas.
   const emAndamento = await checkoutEmAndamento(org.id).catch(() => null);
@@ -163,7 +180,18 @@ export async function obterPainel(): Promise<PainelAssinatura> {
     tipo: contrato.tipo as "ANUAL" | "MENSAL",
     recorrente: contrato.tipo === "MENSAL",
     prazoMinimoAte: prazoMinimoAte(iso(contrato.inicio)),
-    podeCancelar: contrato.tipo === "ANUAL" || prazoMinimoCumprido(iso(contrato.inicio), hoje),
+    podeCancelar: !ctx.assinatura.cancelamento_pedido_em,
+    rescisaoAntecipada: !prazoMinimoCumprido(iso(contrato.inicio), hoje),
+    arrependimentoAte: dentroDoArrependimento(iso(contrato.inicio), hoje) ? somarDiasIso(iso(contrato.inicio), DIAS_ARREPENDIMENTO) : null,
+    cancelamento: ctx.assinatura.cancelamento_pedido_em
+      ? {
+          tipo: ctx.assinatura.cancelamento_tipo,
+          pedidoEm: ctx.assinatura.cancelamento_pedido_em.toISOString(),
+          multaCentavos: ctx.assinatura.cancelamento_multa_centavos ?? 0,
+          memoria: ((ctx.assinatura.cancelamento_demonstrativo as { memoria?: string[] } | null)?.memoria ?? []).slice(0, 20),
+          efetivoEm: ctx.assinatura.cancelamento_efetivo_em ? iso(ctx.assinatura.cancelamento_efetivo_em) : null,
+        }
+      : null,
     valorMensalCentavos: contrato.valor_mensal_centavos,
     estado: r.estado,
     acesso: r.acesso,
@@ -190,6 +218,7 @@ export async function obterPainel(): Promise<PainelAssinatura> {
     cancelamentoEfetivoEm: ctx.assinatura.cancelamento_efetivo_em ? iso(ctx.assinatura.cancelamento_efetivo_em) : null,
     integracaoPendente: ctx.contratos.some((c) => c.status !== "CANCELADO" && !c.asaas_subscription_id),
     liberadoManualmente: r.liberadoManualmente,
+    recorrenciaInterrompida: r.interrupcao ? { inicio: r.interrupcao.inicio, ultimoDia: r.interrupcao.ultimoDia, suspensaoEm: r.interrupcao.suspensaoEm, diasRestantes: r.interrupcao.diasRestantes, vencida: r.interrupcao.vencida } : null,
   };
   return base;
 }

@@ -63,10 +63,15 @@ export function emailsAdminPlataforma(env: NodeJS.ProcessEnv = process.env): str
     .filter(Boolean);
 }
 
-/** Administrador da PLATAFORMA: papel admin E e-mail na lista explícita. Sem a variável, ninguém. */
-export function ehAdminPlataforma(usuario: { papel: string; email: string } | null | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (!usuario || usuario.papel !== "admin") return false;
-  return emailsAdminPlataforma(env).includes(usuario.email.toLowerCase());
+/**
+ * E-mail autorizado a administrar a PLATAFORMA (SYSGC): precisa constar em PLATAFORMA_ADMIN_EMAILS. Sem a variável
+ * (ou vazia), ninguém é autorizado — falha fechada. É a SEGUNDA barreira: a primeira é ser um administrador ativo da
+ * plataforma (tabela própria, `administradores_plataforma`) com sessão própria; usuários operacionais das
+ * conveniências nunca são administradores da plataforma, qualquer que seja o papel ou o e-mail.
+ */
+export function emailAutorizadoPlataforma(email: string | null | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (typeof email !== "string" || !email.trim()) return false;
+  return emailsAdminPlataforma(env).includes(email.trim().toLowerCase());
 }
 
 /** Janela em que uma conciliação bem-sucedida vale como "verificação recente" antes de suspender por atraso. */

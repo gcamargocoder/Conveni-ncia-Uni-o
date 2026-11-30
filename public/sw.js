@@ -139,6 +139,10 @@ self.addEventListener("fetch", (evento) => {
   if (requisicao.method !== "GET") return;
   if (url.origin !== self.location.origin) return;
 
+  // Área da plataforma (SYSGC): o service worker NÃO intercepta nada daqui. Páginas e respostas administrativas
+  // seguem direto para a rede e nunca são guardadas nem servidas do cache (nem a tela offline substitui o painel).
+  if (url.pathname === "/plataforma" || url.pathname.startsWith("/plataforma/") || url.pathname.startsWith("/api/plataforma")) return;
+
   if (requisicao.mode === "navigate") {
     evento.respondWith(estrategiaNetworkFirst(requisicao, url, evento));
     return;

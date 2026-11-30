@@ -1,5 +1,6 @@
 import { dataBR, DIAS_TOLERANCIA, type ResultadoPolitica } from "./politica";
 import { somarDiasIso } from "./cronograma";
+import { chaveAvisoDiario, chaveAvisoPlataforma, chaveSuspensao, chaveSuspensaoPlataforma, mensagemAvisoDiario, mensagemSuspensao } from "./regularizacao";
 
 /**
  * Notificações DENTRO do sistema, derivadas do estado calculado. A `chave` é determinística (por cobrança/contrato):
@@ -23,7 +24,15 @@ export type TipoNotificacao =
   | "CORTESIA"
   | "CONTRATACAO"
   | "INADIMPLENCIA_PLATAFORMA"
-  | "SUSPENSAO_PLATAFORMA";
+  | "CANCELAMENTO_PEDIDO_PLATAFORMA"
+  | "SUSPENSAO_PLATAFORMA"
+  | "REGULARIZACAO_RECORRENCIA"
+  | "SUSPENSAO_RECORRENCIA"
+  | "RECORRENCIA_REGULARIZADA"
+  | "REGULARIZACAO_VINCULADA"
+  | "INTERRUPCAO_PLATAFORMA"
+  | "SUSPENSAO_RECORRENCIA_PLATAFORMA"
+  | "LIMITE_ASAAS_PLATAFORMA";
 
 /** Quem lê: o cliente da conveniência (tela Assinatura) ou a administração da plataforma (área do SaaS). */
 export type DestinoNotificacao = "CLIENTE" | "PLATAFORMA";
@@ -91,7 +100,7 @@ export function notificacoesDevidas(r: ResultadoPolitica, ctx: ContextoNotificac
       mensagem: `A cobrança automática da ${parcela} não foi aprovada ou não foi confirmada. Seu contrato continua vigente e a parcela segue pendente. ${textoPrazos(r, c.vencimento)} Atualize o cartão ou regularize o pagamento pelo link da fatura na tela Assinatura.`,
     });
   }
-  if (cob && r.estado === "EM_TOLERANCIA" && !r.suspensaoAdiadaPorVerificacao) {
+  if (cob && r.estado === "EM_TOLERANCIA" && !r.suspensaoAdiadaPorVerificacao && r.diasAtraso !== null) {
     out.push({
       tipo: "SEGUNDO_AVISO",
       chave: `aviso2:${cob}`,
@@ -133,6 +142,35 @@ export function notificacoesDevidas(r: ResultadoPolitica, ctx: ContextoNotificac
       titulo: "Acesso suspenso por falta de pagamento",
       mensagem: "O acesso operacional foi suspenso. Seus dados estão preservados. Regularize pela tela Assinatura e o acesso volta automaticamente.",
     });
+  }
+  // Recorrência interrompida no Asaas: UM aviso por dia durante o prazo (chave por interrupção + dia civil: reprocessar webhook,
+  // reavaliar ou rodar a rotina de novo nunca duplica), um aviso de suspensão e os avisos da plataforma. O contrato e as parcelas seguem devidos.
+  const ir = r.interrupcao;
+  if (ir && r.estado !== "CANCELADA" && r.estado !== "ENCERRADA") {
+    const nome = ctx.organizacao ?? "cliente";
+    out.push({
+      tipo: "INTERRUPCAO_PLATAFORMA",
+      chave: chaveAvisoPlataforma(ir.id),
+      severidade: "AVISO",
+      destino: "PLATAFORMA",
+      titulo: `Recorrência interrompida: ${nome}`,
+      mensagem: `${nome}: a assinatura foi encerrada/inativada no Asaas em ${dataBR(ir.inicio)} sem que o sistema a tenha cancelado. Prazo de regularização de ${DIAS_TOLERANCIA} dias corridos: acesso liberado até ${dataBR(ir.ultimoDia)}, suspensão em ${dataBR(ir.suspensaoEm)}. Contrato, parcelas e dívida preservados; nada foi quitado nem cancelado.`,
+    });
+    if (!ir.vencida && r.acesso === "LIBERADO") {
+      const m = mensagemAvisoDiario(ir.inicio, ir.hoje);
+      out.push({ tipo: "REGULARIZACAO_RECORRENCIA", chave: chaveAvisoDiario(ir.id, ir.hoje), severidade: ir.diasRestantes <= 1 ? "CRITICA" : "AVISO", titulo: m.titulo, mensagem: m.mensagem });
+    } else if (ir.vencida && r.estado === "SUSPENSA") {
+      const m = mensagemSuspensao(ir.inicio);
+      out.push({ tipo: "SUSPENSAO_RECORRENCIA", chave: chaveSuspensao(ir.id), severidade: "CRITICA", titulo: m.titulo, mensagem: m.mensagem });
+      out.push({
+        tipo: "SUSPENSAO_RECORRENCIA_PLATAFORMA",
+        chave: chaveSuspensaoPlataforma(ir.id),
+        severidade: "CRITICA",
+        destino: "PLATAFORMA",
+        titulo: `Acesso suspenso (recorrência): ${nome}`,
+        mensagem: `${nome} foi suspensa: a recorrência interrompida em ${dataBR(ir.inicio)} não foi regularizada até ${dataBR(ir.ultimoDia)}. Dá para conceder prazo adicional de cortesia na área da plataforma.`,
+      });
+    }
   }
   if (ctx.contratoTipo === "ANUAL" && r.avisoRenovacao && r.diasParaFimContrato !== null) {
     const d = r.diasParaFimContrato;
