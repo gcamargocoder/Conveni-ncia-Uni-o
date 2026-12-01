@@ -3,7 +3,10 @@
  *   - reavalia as assinaturas (avisos do dia, tolerância, suspensão) SEM depender de o cliente abrir o sistema;
  *   - aplica o prazo de regularização de 7 dias da recorrência interrompida (aviso diário e suspensão ao fim do prazo);
  *   - repete a verificação do limite de 12 cobranças do Plano A que ainda não foi confirmada;
- *   - reprocessa eventos do Asaas que ficaram com erro.
+ *   - reprocessa eventos do Asaas que ficaram com erro (e os parados em RECEBIDO);
+ *   - expira Checkouts vencidos sem webhook e abre a pendência de CHECKOUT_PAID sem assinatura/cobrança;
+ *   - monitora: pendências de conciliação paradas, eventos que esgotaram as tentativas e a fila de webhook do Asaas (interrompida ⇒ erro).
+ * Código de saída 1 quando há `erros` (inclui os problemas críticos acima); `alertas` só pedem atenção humana.
  *
  *   npm run licenca:rotina
  *
@@ -21,6 +24,7 @@ async function principal() {
   console.log(`Banco de destino: ${u.hostname}:${u.port || "5432"}${u.pathname}`);
   const r = await rotinaDiariaLicenca();
   console.log(JSON.stringify(r, null, 2));
+  for (const a of r.alertas) console.warn(`ALERTA: ${a}`);
   if (r.erros.length > 0) process.exitCode = 1;
 }
 

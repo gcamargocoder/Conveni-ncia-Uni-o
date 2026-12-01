@@ -35,7 +35,7 @@ export function PainelAssinatura({ painel, ehAdmin, retornoCheckout = null }: Pr
   const router = useRouter();
   const { mostrar } = useToast();
   const [pendente, iniciar] = useTransition();
-  const [modal, setModal] = useState<null | "renovar" | "cancelar">(null);
+  const [modal, setModal] = useState<null | "renovar" | "cancelar" | "trocar-plano">(null);
   const [motivo, setMotivo] = useState("");
   const a = painel.assinatura;
 
@@ -97,16 +97,41 @@ export function PainelAssinatura({ painel, ehAdmin, retornoCheckout = null }: Pr
             <p className="text-sm text-slate-700">O Asaas informou o pagamento do checkout. Estamos aguardando a criação da assinatura e a confirmação da primeira mensalidade. Seu acesso não muda até lá.</p>
           ) : painel.checkout.status === "ABERTO" && painel.checkout.link ? (
             <>
-              <p className="text-sm text-slate-700">Você iniciou a contratação e ainda não concluiu o pagamento. O link vale até {new Date(painel.checkout.expiraEm).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })}.</p>
+              <p className="text-sm text-slate-800" data-testid="checkout-aberto-mensagem">
+                O pagamento ainda não foi concluído. Se o cartão foi recusado, você pode tentar novamente no mesmo Checkout enquanto ele estiver válido.
+              </p>
+              <p className="text-sm text-slate-600" data-testid="checkout-aberto-detalhes">
+                Plano escolhido: {painel.planos.find((p) => p.codigo === painel.checkout!.planoCodigo)?.nome ?? painel.checkout.planoCodigo}. Válido até {new Date(painel.checkout.expiraEm).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short" })} (horário de Brasília).
+              </p>
               <div className="flex flex-wrap gap-2">
                 <a href={painel.checkout.link} className="inline-flex"><Button tamanho="md" type="button"><CreditCard className="w-4 h-4" /> Continuar para o pagamento <ExternalLink className="w-3.5 h-3.5" /></Button></a>
-                {ehAdmin && <Button variante="secondary" tamanho="md" disabled={pendente} onClick={() => executar(cancelarCheckoutAction, "Contratação cancelada. Nada foi cobrado.")}>Cancelar contratação</Button>}
+                {ehAdmin && <Button variante="secondary" tamanho="md" disabled={pendente} onClick={() => setModal("trocar-plano")}>Escolher outro plano</Button>}
+                {ehAdmin && <Button variante="ghost" tamanho="md" disabled={pendente} onClick={() => executar(cancelarCheckoutAction, "Contratação cancelada. Nada foi cobrado.")}>Cancelar contratação</Button>}
+              </div>
+            </>
+          ) : painel.checkout.status === "ABERTO" && painel.checkout.expirado ? (
+            <>
+              <p className="text-sm text-slate-700" data-testid="checkout-expirando">O tempo do pagamento acabou. Estamos encerrando essa tentativa; atualize a tela em instantes para escolher o plano de novo. Nada foi cobrado por este link vencido.</p>
+              <div className="flex flex-wrap gap-2">
+                <Button variante="secondary" tamanho="md" disabled={pendente} onClick={() => router.refresh()}><RefreshCw className="w-4 h-4" /> Atualizar</Button>
               </div>
             </>
           ) : (
             <p className="text-sm text-slate-700">Não foi possível confirmar o início do pagamento com o Asaas. Para evitar cobrança em duplicidade, aguarde até uma hora ou fale com o suporte.</p>
           )}
         </Card>
+      )}
+
+      {!painel.checkout && painel.checkoutExpirado && !a && (
+        <Alert variante="warning" titulo="Pagamento expirado" data-testid="checkout-expirado">
+          O tempo do pagamento acabou em {new Date(painel.checkoutExpirado.expiraEm).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short" })} (horário de Brasília). Se você não chegou a concluir o pagamento, nada foi contratado nem cobrado: escolha o plano para começar de novo.
+        </Alert>
+      )}
+
+      {painel.pendenciaEmAnalise && (
+        <Alert variante="info" titulo="Pagamento em análise" data-testid="pendencia-em-analise">
+          Há uma ocorrência no seu pagamento que está em análise pelo nosso suporte. Você não precisa pagar de novo por enquanto, e isso não significa que há uma cobrança em atraso. Se for preciso algo de você, entraremos em contato.
+        </Alert>
       )}
 
       {a ? (
@@ -281,7 +306,7 @@ export function PainelAssinatura({ painel, ehAdmin, retornoCheckout = null }: Pr
           )}
         </>
       ) : (
-        !painel.checkout && <FluxoContrato painel={painel} ehAdmin={ehAdmin} />
+        !painel.checkout && !painel.pendenciaEmAnalise && <FluxoContrato painel={painel} ehAdmin={ehAdmin} />
       )}
 
       {ehAdmin && <ContratosAceitos contratos={painel.contratosAceitos} />}
@@ -331,6 +356,24 @@ export function PainelAssinatura({ painel, ehAdmin, retornoCheckout = null }: Pr
           router.refresh();
         }}
       />
+
+      <Modal
+        aberto={modal === "trocar-plano"}
+        titulo="Escolher outro plano"
+        onFechar={() => setModal(null)}
+        bloqueado={pendente}
+        rodape={
+          <>
+            <Button variante="secondary" tamanho="sm" disabled={pendente} onClick={() => setModal(null)}>Voltar</Button>
+            <Button tamanho="sm" disabled={pendente} onClick={() => executar(cancelarCheckoutAction, "Pagamento anterior encerrado. Escolha o novo plano.")} data-testid="confirmar-trocar-plano">Encerrar o pagamento atual e escolher outro plano</Button>
+          </>
+        }
+      >
+        <p className="text-sm text-slate-700">
+          Para escolher outro plano, vamos primeiro encerrar o pagamento atual junto ao Asaas. Só depois que o encerramento for confirmado você poderá escolher o novo plano. Se o encerramento não puder ser confirmado, nada muda e você pode continuar pelo link atual.
+        </p>
+        <p className="text-sm text-slate-500 mt-2">Se você já concluiu o pagamento, ele não será cancelado: aguarde a confirmação.</p>
+      </Modal>
 
       <ModalCancelamento
         aberto={modal === "cancelar"}

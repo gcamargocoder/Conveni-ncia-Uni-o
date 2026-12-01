@@ -17,7 +17,9 @@ export class AsaasErro extends Error {
     mensagem: string,
     readonly status: number | null,
     /** true = falha de comunicação/limite/servidor: tentar de novo depois; NUNCA tratar como inadimplência. */
-    readonly transitorio: boolean
+    readonly transitorio: boolean,
+    /** Código de erro devolvido pelo Asaas (errors[0].code), quando houver. */
+    readonly codigo: string | null = null
   ) {
     super(mensagem);
     this.name = "AsaasErro";
@@ -134,12 +136,21 @@ export interface AsaasApi {
   obterCobranca(paymentId: string): Promise<PagamentoAsaasApi>;
   cancelarAssinatura(subscriptionId: string): Promise<void>;
   criarCheckout(e: EntradaCheckout): Promise<CheckoutAsaas>;
-  cancelarCheckout(checkoutId: string): Promise<void>;
+  /**
+   * POST /v3/checkouts/{id}/cancel (corpo vazio). 200 devolve o Checkout com `status` (ACTIVE | CANCELED | EXPIRED | PAID). Comprovado no Sandbox:
+   * cancelar um Checkout que NÃO está ativo (já cancelado, expirado ou pago) devolve 400 `invalid_action`; id desconhecido devolve 404.
+   */
+  cancelarCheckout(checkoutId: string): Promise<{ status: string | null }>;
   obterAssinatura(subscriptionId: string): Promise<AssinaturaAsaasDetalhe>;
   /** GET /v3/customers?cpfCnpj=… (filtro comprovado no Sandbox). Só leitura; nunca altera o cadastro. */
   buscarClientesPorDocumento(cpfCnpj: string): Promise<ClienteAsaasDetalhe[]>;
   /** GET /v3/customers/{id}. */
   obterCliente(customerId: string): Promise<ClienteAsaasDetalhe>;
+  /**
+   * GET /v3/webhooks: configurações de webhook da conta (só leitura; comprovado no Sandbox). Usado pela rotina para ALERTAR quando a fila foi
+   * interrompida (a doc: após 15 falhas consecutivas a fila é interrompida e os eventos ficam guardados por 14 dias). Opcional.
+   */
+  listarWebhooks?(): Promise<{ id: string; enabled: boolean; interrupted: boolean }[]>;
   /** PUT /v3/subscriptions/{id}: devolve a assinatura como o Asaas a gravou (o chamador SEMPRE reconsulta para confirmar). */
   atualizarAssinatura(subscriptionId: string, dados: { maxPayments: number }): Promise<AssinaturaAsaasDetalhe>;
 }
@@ -255,9 +266,10 @@ export function criarAsaasApi(config: ConfigAsaas = configAsaas(), fetchImpl: ty
     }
     if (!resposta.ok) {
       const transitorio = resposta.status === 429 || resposta.status >= 500;
-      const erros = (json as { errors?: { description?: string }[] } | null)?.errors;
+      const erros = (json as { errors?: { code?: string; description?: string }[] } | null)?.errors;
       const detalhe = erros?.[0]?.description ?? `HTTP ${resposta.status}`;
-      throw new AsaasErro(`Asaas recusou a operação: ${detalhe}`, resposta.status, transitorio);
+      const codigo = typeof erros?.[0]?.code === "string" ? erros[0].code : null;
+      throw new AsaasErro(`Asaas recusou a operação: ${detalhe}`, resposta.status, transitorio, codigo);
     }
     return json as T;
   }
@@ -298,7 +310,12 @@ export function criarAsaasApi(config: ConfigAsaas = configAsaas(), fetchImpl: ty
       return { id: r.id, link: r.link, status: r.status };
     },
     async cancelarCheckout(checkoutId) {
-      await chamar<unknown>("POST", `/checkouts/${encodeURIComponent(checkoutId)}/cancel`);
+      const r = await chamar<{ status?: unknown }>("POST", `/checkouts/${encodeURIComponent(checkoutId)}/cancel`, {});
+      return { status: typeof r?.status === "string" ? r.status : null };
+    },
+    async listarWebhooks() {
+      const r = await chamar<{ data?: Record<string, unknown>[] }>("GET", "/webhooks?limit=100");
+      return (r?.data ?? []).map((w) => ({ id: String(w.id ?? ""), enabled: w.enabled === true, interrupted: w.interrupted === true }));
     },
     async obterAssinatura(subscriptionId) {
       return lerDetalhe(await chamar<Record<string, unknown>>("GET", `/subscriptions/${encodeURIComponent(subscriptionId)}`));

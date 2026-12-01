@@ -522,6 +522,7 @@ model Organizacao {
   notificacoes LicencaNotificacao[]
   historico    LicencaHistorico[]
   checkouts    LicencaCheckout[]
+  pendenciasConciliacao PendenciaConciliacao[]
   aceites      ContratoAceite[]
   multas       MultaCancelamento[]
   restituicoes Restituicao[]
@@ -746,7 +747,7 @@ model LicencaCheckout {
   plano_codigo          String // ANUAL | MENSAL
   valor_centavos        Int // snapshot do preço no servidor (nunca vem do navegador)
   ancora                DateTime  @db.Date // dia civil (America/Sao_Paulo) da contratação = 1º vencimento
-  status                String    @default("CRIANDO") // CRIANDO | ABERTO | INCERTO | PAGO | CONCLUIDO | CANCELADO | EXPIRADO | ABANDONADO | FALHA
+  status                String    @default("CRIANDO") // CRIANDO | ABERTO | INCERTO | PAGO | CONCLUIDO | CANCELADO | EXPIRADO | ABANDONADO | FALHA | PENDENTE_CONCILIACAO
   asaas_checkout_id     String?   @unique
   link                  String?
   expira_em             DateTime  @db.Timestamptz(6)
@@ -772,6 +773,7 @@ model LicencaCheckout {
   contratoAlvo Contrato?      @relation("CheckoutContratoAlvo", fields: [contrato_alvo_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "licenca_checkouts_contrato_alvo_fkey")
   interrupcao LicencaInterrupcao? @relation(fields: [interrupcao_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "licenca_checkouts_interrupcao_fkey")
   aceite      ContratoAceite?
+  pendenciasConciliacao PendenciaConciliacao[]
 
   @@index([organizacao_id, status])
   @@index([contrato_alvo_id], map: "licenca_checkouts_contrato_alvo_idx")
@@ -822,6 +824,8 @@ model AdministradorPlataforma {
   restAprovadas   Restituicao[]       @relation("restAprovadaPor")
   restExecutadas  Restituicao[]       @relation("restExecutadaPor")
   restCanceladas  Restituicao[]       @relation("restCanceladaPor")
+  pendenciasTratadas PendenciaConciliacao[]
+  pendenciasHistorico PendenciaConciliacaoHistorico[]
 
   @@map("administradores_plataforma")
 }
@@ -1050,4 +1054,61 @@ model LicencaInterrupcao {
   @@index([estado])
   @@index([assinatura_id])
   @@map("licenca_interrupcoes")
+}
+
+/// Ocorrência financeira/operacional do Checkout que não vira contrato sozinha nem pode ser descartada. Só registro e acompanhamento:
+/// nada aqui estorna, cancela ou cobra. Encerrar exige decisão, justificativa e responsável (CHECK no banco).
+model PendenciaConciliacao {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizacao_id        String?   @db.Uuid
+  tipo                  String // ASSINATURA_COM_CONTRATO_VIGENTE | ASSINATURA_FORA_DA_JANELA | ASSINATURA_DIVERGENTE | CHECKOUT_PAGO_INTENCAO_SUBSTITUIDA | CHECKOUT_PAGO_SEM_CONTRATO
+  situacao              String    @default("ABERTA") // ABERTA | EM_ANALISE | RESOLVIDA | DESCARTADA_COM_JUSTIFICATIVA
+  chave                 String    @unique
+  intencao_id           String?   @db.Uuid
+  asaas_checkout_id     String?
+  checkout_session      String?
+  asaas_subscription_id String?
+  asaas_payment_id      String?
+  asaas_event_id        String?
+  evento_tipo           String?
+  valor_centavos        Int?
+  motivo                String
+  detalhes              Json?
+  ocorrida_em           DateTime? @db.Timestamptz(6)
+  responsavel_id        String?   @db.Uuid
+  decisao               String? // MANTER_CONTRATO_VIGENTE | APROVEITAR_COMO_CONTRATACAO | SEM_ACAO_NECESSARIA | TRATADA_FORA_DO_SISTEMA
+  justificativa         String?
+  resolvida_em          DateTime? @db.Timestamptz(6)
+  created_at            DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at            DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+
+  organizacao Organizacao?                    @relation(fields: [organizacao_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "pendencias_conciliacao_organizacao_fkey")
+  intencao    LicencaCheckout?                @relation(fields: [intencao_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "pendencias_conciliacao_intencao_fkey")
+  responsavel AdministradorPlataforma?        @relation(fields: [responsavel_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "pendencias_conciliacao_responsavel_fkey")
+  historico   PendenciaConciliacaoHistorico[]
+
+  @@index([situacao, created_at], map: "pendencias_conciliacao_situacao_idx")
+  @@index([organizacao_id, situacao], map: "pendencias_conciliacao_organizacao_idx")
+  @@index([asaas_subscription_id], map: "pendencias_conciliacao_assinatura_idx")
+  @@index([asaas_payment_id], map: "pendencias_conciliacao_cobranca_idx")
+  @@map("pendencias_conciliacao")
+}
+
+/// Histórico só de acréscimo (o banco recusa UPDATE e DELETE).
+model PendenciaConciliacaoHistorico {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  pendencia_id   String   @db.Uuid
+  acao           String // ABERTA_AUTOMATICAMENTE | OCORRENCIA_REPETIDA | COBRANCA_ASSOCIADA | ANALISE_INICIADA | DECISAO_REGISTRADA | REABERTA
+  de_situacao    String?
+  para_situacao  String?
+  responsavel_id String?  @db.Uuid
+  justificativa  String?
+  detalhes       Json?
+  created_at     DateTime @default(now()) @db.Timestamptz(6)
+
+  pendencia   PendenciaConciliacao     @relation(fields: [pendencia_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "pendencias_conciliacao_historico_pendencia_fkey")
+  responsavel AdministradorPlataforma? @relation(fields: [responsavel_id], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "pendencias_conciliacao_historico_responsavel_fkey")
+
+  @@index([pendencia_id, created_at], map: "pendencias_conciliacao_historico_pendencia_idx")
+  @@map("pendencias_conciliacao_historico")
 }

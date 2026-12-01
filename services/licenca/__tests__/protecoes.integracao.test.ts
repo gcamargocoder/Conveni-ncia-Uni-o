@@ -90,7 +90,9 @@ class FakeAsaas implements AsaasApi {
     this.checkouts.push({ id, entrada });
     return { id, link: `https://sandbox.asaas.com/checkoutSession/show/${id}`, status: "ACTIVE" };
   }
-  async cancelarCheckout() {}
+  async cancelarCheckout() {
+    return { status: "CANCELED" };
+  }
   async obterAssinatura(id: string) {
     this.gets++;
     if (this.falhaObter) throw this.falhaObter;

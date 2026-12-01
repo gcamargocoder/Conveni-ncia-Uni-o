@@ -13,6 +13,8 @@ import { garantirLimiteDoContrato } from "./limite-asaas.service";
 import { resolverClienteAsaas } from "./cliente-asaas.service";
 import { vincularRegularizacao } from "./vinculo-regularizacao.service";
 import { criarNotificacoes, iso, paraDate, persistirAvaliacao, registrarHistorico } from "./nucleo";
+import { associarCobrancaAPendencia, existePendenciaBloqueante, registrarPendencia } from "./pendencia.service";
+import { logLicenca } from "@/lib/licenca/log";
 
 /**
  * Contratação pelo ASAAS CHECKOUT HOSPEDADO (cartão de crédito, cobrança recorrente criada pelo Asaas).
@@ -30,12 +32,20 @@ import { criarNotificacoes, iso, paraDate, persistirAvaliacao, registrarHistoric
  *    devolvem o MESMO link; falha de comunicação com resultado incerto bloqueia nova tentativa até o checkout expirar.
  */
 
-const CARENCIA_ABANDONO_MIN = 30; // depois de expirado, espera um pouco por webhooks atrasados antes de marcar ABANDONADO
+const MARGEM_EXPIRACAO_LOCAL_MS = 60_000; // o Checkout do Asaas expira um pouco depois do nosso prazo: só resolvemos localmente depois dessa folga
 const CRIANDO_TRAVADO_MIN = 2; // "CRIANDO" há mais que isso = a requisição morreu no meio: resultado incerto
-const JANELA_VINCULO_DIAS = 3; // só intenções recentes disputam uma assinatura nova do Asaas
+const JANELA_VINCULO_DIAS = 3; // só assinaturas de intenções recentes viram contrato sozinhas; fora disso viram PENDÊNCIA (nunca são descartadas)
+const PAGO_SEM_CONTRATO_MIN_PADRAO = 60; // CHECKOUT_PAID sem assinatura/cobrança por esse tempo vira pendência de conciliação
+
+/** Prazo (minutos) para a assinatura chegar depois do CHECKOUT_PAID. Configurável por LICENCA_PAGO_SEM_CONTRATO_MIN (padrão 60). */
+export function minutosPagoSemContrato(): number {
+  const v = Number(process.env.LICENCA_PAGO_SEM_CONTRATO_MIN);
+  return Number.isFinite(v) && v >= 1 && v <= 10_080 ? Math.floor(v) : PAGO_SEM_CONTRATO_MIN_PADRAO;
+}
 
 export const EM_ANDAMENTO = ["CRIANDO", "ABERTO", "INCERTO", "PAGO"] as const;
-const PODE_RECEBER_ASSINATURA = ["CRIANDO", "ABERTO", "INCERTO", "PAGO", "ABANDONADO", "EXPIRADO", "CANCELADO"];
+/** Intenções sem contrato que ainda podem receber uma assinatura do Asaas (a evidência financeira nunca é ignorada por idade). */
+const PODE_RECEBER_ASSINATURA = ["CRIANDO", "ABERTO", "INCERTO", "PAGO", "ABANDONADO", "EXPIRADO", "CANCELADO", "PENDENTE_CONCILIACAO"];
 
 const minutos = (n: number) => n * 60_000;
 
@@ -69,18 +79,70 @@ export function baseDoApp(appUrl?: string): string {
 
 type Cliente = Prisma.TransactionClient | typeof prisma;
 
-/** Intenções que ficaram sem desfecho: "CRIANDO" travada vira INCERTO; expirada (com carência) vira ABANDONADO. */
+/**
+ * Intenções que ficaram sem desfecho: "CRIANDO" travada vira INCERTO; ABERTO/INCERTO com o prazo esgotado vira EXPIRADO (sem depender
+ * do CHECKOUT_EXPIRED, que pode atrasar ou não chegar; um CHECKOUT_PAID tardio continua sendo tratado). CHECKOUT_PAID sem contrato
+ * depois do prazo de espera vira pendência de conciliação (e deixa de ocupar a vaga de "em andamento").
+ */
 export async function encerrarCheckoutsAbandonados(c: Cliente, organizacaoId: string, agora: Date): Promise<number> {
   const travadas = await c.licencaCheckout.updateMany({
     where: { organizacao_id: organizacaoId, status: "CRIANDO", created_at: { lt: new Date(agora.getTime() - minutos(CRIANDO_TRAVADO_MIN)) } },
     data: { status: "INCERTO", motivo: "a requisição de criação não terminou; resultado incerto" },
   });
-  const limite = new Date(agora.getTime() - minutos(CARENCIA_ABANDONO_MIN));
-  const abandonados = await c.licencaCheckout.updateMany({
-    where: { organizacao_id: organizacaoId, status: { in: ["ABERTO", "INCERTO"] }, expira_em: { lt: limite } },
-    data: { status: "ABANDONADO", motivo: "checkout expirado sem pagamento" },
+  const limite = new Date(agora.getTime() - MARGEM_EXPIRACAO_LOCAL_MS);
+  const vencidos = await c.licencaCheckout.findMany({ where: { organizacao_id: organizacaoId, status: { in: ["ABERTO", "INCERTO"] }, expira_em: { lt: limite } }, select: { id: true } });
+  let expirados = 0;
+  for (const v of vencidos) {
+    const r = await c.licencaCheckout.updateMany({ where: { id: v.id, status: { in: ["ABERTO", "INCERTO"] } }, data: { status: "EXPIRADO", motivo: "prazo de pagamento esgotado (expiração local, sem depender do CHECKOUT_EXPIRED)" } });
+    if (r.count === 1) {
+      expirados++;
+      await registrarHistorico(c, { organizacaoId, tipo: "ACAO", origem: "SISTEMA", acao: "CHECKOUT_EXPIRADO_LOCAL", motivo: "O prazo do Checkout acabou sem pagamento: encerrado localmente. Nada foi contratado nem cobrado." });
+    }
+  }
+  const sinalizados = await sinalizarPagosSemContrato(c, organizacaoId, agora);
+  return travadas.count + expirados + sinalizados;
+}
+
+/**
+ * CHECKOUT_PAID sem assinatura/cobrança depois de `minutosPagoSemContrato()`: o sistema NÃO presume pagamento nem contrato. Abre a pendência
+ * de conciliação (para o suporte), muda a intenção para PENDENTE_CONCILIACAO (que não ocupa o índice de "em andamento", mas ainda recebe a
+ * assinatura se ela chegar) e a nova contratação fica em espera enquanto a pendência estiver aberta. Idempotente.
+ */
+export async function sinalizarPagosSemContrato(c: Cliente, organizacaoId: string | null, agora: Date): Promise<number> {
+  const prazo = minutosPagoSemContrato();
+  const limite = new Date(agora.getTime() - minutos(prazo));
+  const pagos = await c.licencaCheckout.findMany({
+    where: { status: "PAGO", contrato_id: null, ...(organizacaoId ? { organizacao_id: organizacaoId } : {}), OR: [{ ultimo_evento_em: { lt: limite } }, { ultimo_evento_em: null, updated_at: { lt: limite } }] },
   });
-  return travadas.count + abandonados.count;
+  let n = 0;
+  for (const p of pagos) {
+    // Atômico: a intenção só muda de estado junto com a abertura da pendência (uma falha no meio não pode deixar a intenção fora do
+    // "em andamento" sem pendência: ela nunca mais seria sinalizada).
+    const feito = await emTransacao(c, async (t) => {
+    const r = await t.licencaCheckout.updateMany({ where: { id: p.id, status: "PAGO", contrato_id: null }, data: { status: "PENDENTE_CONCILIACAO", motivo: `CHECKOUT_PAID sem assinatura/cobrança em ${prazo} minutos` } });
+    if (r.count !== 1) return false;
+    await registrarPendencia(t, {
+      chave: `pago-sem-contrato:${p.id}`,
+      tipo: "CHECKOUT_PAGO_SEM_CONTRATO",
+      organizacaoId: p.organizacao_id,
+      intencaoId: p.id,
+      asaasCheckoutId: p.asaas_checkout_id,
+      checkoutSession: p.asaas_checkout_id,
+      eventoTipo: "CHECKOUT_PAID",
+      motivo: `O Asaas informou o pagamento do Checkout, mas nenhuma assinatura ou cobrança chegou em ${prazo} minutos. Nada foi presumido: aguarda conferência do suporte.`,
+      detalhes: { plano: p.plano_codigo, valorEsperadoCentavos: p.valor_centavos, prazoMinutos: prazo },
+      ocorridaEm: p.ultimo_evento_em,
+    });
+    await registrarHistorico(t, { organizacaoId: p.organizacao_id, tipo: "ACAO", origem: "SISTEMA", acao: "CHECKOUT_PAGO_SEM_CONTRATO", motivo: `CHECKOUT_PAID sem assinatura/cobrança em ${prazo} minutos: pendência de conciliação aberta. Contrato, parcela e acesso não foram alterados.`, detalhes: { intencaoId: p.id } });
+    return true;
+    });
+    if (feito) n++;
+  }
+  return n;
+}
+
+function emTransacao<T>(c: Cliente, f: (t: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  return "$transaction" in c ? (c as typeof prisma).$transaction((t) => f(t)) : f(c as Prisma.TransactionClient);
 }
 
 export async function iniciarCheckout(e: EntradaCheckout, profundidade = 0): Promise<ResultadoCheckout> {
@@ -91,11 +153,16 @@ export async function iniciarCheckout(e: EntradaCheckout, profundidade = 0): Pro
   if (!api) throw new LicencaErro("Integração com o Asaas ainda não configurada neste ambiente.", "ASAAS_NAO_CONFIGURADO");
   const base = baseDoApp(e.appUrl);
 
+  // Resolve ANTES, fora da transação, o que ficou sem desfecho (expirados, pagos sem contrato): se a transação abaixo recusar a
+  // contratação com um erro, essa resolução não é desfeita junto (o rollback apagaria a pendência recém-aberta).
+  await encerrarCheckoutsAbandonados(prisma, e.organizacaoId, agora);
   // Fase 1 (sob trava): validações, limpeza de abandonados e reserva da intenção. A chamada ao Asaas fica FORA da transação.
   const fase = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(90210002)`;
     const org = await verificarPodeContratar(tx, e.organizacaoId, hoje);
     await encerrarCheckoutsAbandonados(tx, org.id, agora);
+    // Pagamento do Checkout sem contrato em análise: contratar de novo poderia cobrar em duplicidade.
+    if (await existePendenciaBloqueante(tx, org.id)) throw new LicencaErro("Há um pagamento seu em análise pelo suporte. Para evitar cobrança em duplicidade, aguarde o retorno antes de contratar de novo.", "PAGAMENTO_EM_ANALISE");
     const ativa = await tx.licencaCheckout.findFirst({ where: { organizacao_id: org.id, status: { in: [...EM_ANDAMENTO] } } });
     // ACEITE DO CONTRATO: validado aqui, no servidor, ANTES de qualquer chamada ao Asaas (a chamada fica fora desta transação).
     const aceite = await validarAceiteParaUso(tx, {
@@ -113,6 +180,7 @@ export async function iniciarCheckout(e: EntradaCheckout, profundidade = 0): Pro
     dadosDeCobrancaDoAceite(aceite);
     if (ativa) {
       if (ativa.status === "ABERTO" && ativa.link && ativa.expira_em > agora && ativa.plano_codigo === plano.codigo) return { tipo: "reaproveitar" as const, intencao: ativa };
+      if (ativa.status === "ABERTO" && ativa.expira_em <= agora) throw new LicencaErro("O pagamento anterior acabou de expirar. Aguarde um instante e tente de novo.", "CHECKOUT_EXPIRANDO");
       if (ativa.status === "ABERTO") return { tipo: "trocar" as const, intencao: ativa };
       if (ativa.status === "PAGO") throw new LicencaErro("Seu pagamento está sendo confirmado pelo Asaas. Aguarde alguns minutos e atualize a tela.", "CHECKOUT_PAGO_AGUARDANDO");
       if (ativa.status === "CRIANDO") throw new LicencaErro("Já há uma contratação sendo iniciada. Aguarde alguns instantes.", "CHECKOUT_EM_CRIACAO");
@@ -141,7 +209,9 @@ export async function iniciarCheckout(e: EntradaCheckout, profundidade = 0): Pro
   }
   if (fase.tipo === "trocar") {
     if (profundidade > 0) throw new LicencaErro("Não foi possível trocar o plano agora. Tente novamente.", "CHECKOUT_TROCA");
-    await cancelarCheckoutAberto(fase.intencao, api, "plano trocado pelo cliente");
+    // A troca só segue depois de o Asaas CONFIRMAR que a sessão anterior não pode mais gerar cobrança (cancelada, expirada ou inativa).
+    // Qualquer outro desfecho interrompe com erro e preserva a intenção anterior: nunca há duas sessões potencialmente pagáveis.
+    await cancelarCheckoutAberto(fase.intencao, api, "plano trocado pelo cliente", agora);
     return iniciarCheckout(e, profundidade + 1);
   }
 
@@ -193,7 +263,7 @@ export async function enviarCheckout(p: {
     const criado = await api.criarCheckout(dados);
     if (!linkDoCheckoutValido(criado.link)) {
       // O checkout existe no Asaas mas o link não é utilizável: nunca vai ao navegador; cancela o checkout e libera nova tentativa.
-      await api.cancelarCheckout(criado.id).catch(() => undefined);
+      await api.cancelarCheckout(criado.id).catch(() => undefined); // melhor esforço: o link inválido nunca vai ao navegador
       await prisma.licencaCheckout.update({ where: { id: intencao.id }, data: { status: "FALHA", asaas_checkout_id: criado.id, motivo: "link de checkout inválido devolvido pelo Asaas" } });
       throw new LicencaErro("O Asaas devolveu um link de pagamento inválido. Tente novamente ou fale com o suporte.", "CHECKOUT_LINK_INVALIDO");
     }
@@ -215,15 +285,112 @@ export async function enviarCheckout(p: {
   }
 }
 
-export async function cancelarCheckoutAberto(intencao: LicencaCheckout, api: AsaasApi, motivo: string): Promise<void> {
-  if (!intencao.asaas_checkout_id) throw new LicencaErro("O checkout ainda não foi confirmado pelo Asaas. Aguarde a expiração.", "CHECKOUT_SEM_ID");
-  try {
-    await api.cancelarCheckout(intencao.asaas_checkout_id);
-  } catch (e) {
-    if (!(e instanceof AsaasErro) || e.status !== 404) throw new LicencaErro("Não foi possível cancelar o checkout no Asaas agora. Tente novamente.", "CHECKOUT_CANCELAMENTO_FALHOU");
+export type DesfechoCancelamento = "CANCELADO" | "EXPIRADO" | "NAO_ATIVO";
+
+async function encerrarIntencao(intencao: LicencaCheckout, status: "CANCELADO" | "EXPIRADO" | "ABANDONADO" | "INCERTO", motivo: string, acao: string, origem: "CLIENTE" | "SISTEMA"): Promise<void> {
+  const r = await prisma.licencaCheckout.updateMany({ where: { id: intencao.id, status: { in: ["ABERTO", "INCERTO"] } }, data: { status, motivo: motivo.slice(0, 300) } });
+  if (r.count === 1) {
+    await registrarHistorico(prisma, { organizacaoId: intencao.organizacao_id, tipo: "ACAO", origem, acao, motivo });
+    logLicenca("info", "checkout_encerrado", { intencaoId: intencao.id, checkoutId: intencao.asaas_checkout_id, organizacaoId: intencao.organizacao_id, status, codigo: acao });
   }
-  await prisma.licencaCheckout.updateMany({ where: { id: intencao.id, status: "ABERTO" }, data: { status: "CANCELADO", motivo } });
-  await registrarHistorico(prisma, { organizacaoId: intencao.organizacao_id, tipo: "ACAO", origem: "CLIENTE", acao: "CHECKOUT_CANCELADO", motivo });
+}
+
+/**
+ * Encerra o Checkout ABERTO no Asaas e SÓ marca a intenção como encerrada quando o resultado é comprovado. Contrato com o Asaas
+ * (comprovado no Sandbox em 01/12/2026): 200 com status CANCELED = cancelado; Checkout que não está ativo (já cancelado, expirado ou
+ * pago) devolve 400 `invalid_action`; id desconhecido devolve 404; o Checkout não tem consulta (GET).
+ *
+ *  - já passou do prazo: resolve localmente como EXPIRADO, sem chamar o Asaas;
+ *  - 200 CANCELED → CANCELADO; 200 EXPIRED → EXPIRADO;
+ *  - 400 invalid_action (não está mais ativo) → sessão não aceita mais pagamento: ABANDONADO (desfecho real vem pelos eventos; se ela
+ *    foi paga, o CHECKOUT_PAID/assinatura são tratados normalmente, inclusive como pendência);
+ *  - 200 PAID → o cliente pagou: NÃO é cancelamento (intenção PAGO, a conciliação segue) e o erro avisa;
+ *  - 200 ACTIVE, 404, 400 de outro tipo ou erro: a intenção CONTINUA como estava e a troca fica indisponível (erro);
+ *  - falha de rede, timeout, 429, 5xx ou resposta sem status: INCERTO (bloqueia substituição insegura até expirar).
+ */
+export async function cancelarCheckoutAberto(intencao: LicencaCheckout, api: AsaasApi, motivo: string, agora: Date = new Date()): Promise<DesfechoCancelamento> {
+  if (intencao.expira_em.getTime() < agora.getTime() - MARGEM_EXPIRACAO_LOCAL_MS) {
+    await encerrarIntencao(intencao, "EXPIRADO", "prazo de pagamento esgotado (expiração local); cancelamento externo desnecessário", "CHECKOUT_EXPIRADO_LOCAL", "SISTEMA");
+    return "EXPIRADO";
+  }
+  if (!intencao.asaas_checkout_id) throw new LicencaErro("O checkout ainda não foi confirmado pelo Asaas. Aguarde a expiração.", "CHECKOUT_SEM_ID");
+  const id = intencao.asaas_checkout_id;
+  const naoConfirmado = async (detalhe: string): Promise<never> => {
+    await registrarHistorico(prisma, { organizacaoId: intencao.organizacao_id, tipo: "ACAO", origem: "SISTEMA", acao: "CHECKOUT_CANCELAMENTO_NAO_CONFIRMADO", motivo: `O Asaas não confirmou o cancelamento do Checkout (${detalhe}). A contratação anterior foi preservada; nada foi trocado.`, detalhes: { intencaoId: intencao.id } });
+    throw new LicencaErro("Não foi possível encerrar o pagamento anterior com segurança. A troca de plano está temporariamente indisponível; tente novamente em alguns minutos ou fale com o suporte.", "CHECKOUT_CANCELAMENTO_NAO_CONFIRMADO");
+  };
+  let resposta: { status: string | null };
+  try {
+    resposta = await api.cancelarCheckout(id);
+  } catch (e) {
+    if (e instanceof AsaasErro && e.status === 400 && e.codigo === "invalid_action") {
+      await encerrarIntencao(intencao, "ABANDONADO", "o Checkout não está mais ativo no Asaas (cancelado, expirado ou pago); desfecho aguardado pelos eventos", "CHECKOUT_NAO_ATIVO", "SISTEMA");
+      return "NAO_ATIVO";
+    }
+    if (e instanceof AsaasErro && e.status === 404) return naoConfirmado("não encontrado, HTTP 404");
+    if (!(e instanceof AsaasErro) || e.transitorio || e.status === null) {
+      await encerrarIntencao(intencao, "INCERTO", "falha de comunicação ao cancelar o Checkout; resultado incerto", "CHECKOUT_CANCELAMENTO_INCERTO", "SISTEMA");
+      throw new LicencaErro("Não foi possível falar com o Asaas para encerrar o pagamento anterior. Por segurança a troca de plano fica indisponível até a sessão anterior expirar (até uma hora) ou o suporte conferir.", "CHECKOUT_INCERTO");
+    }
+    return naoConfirmado(`HTTP ${e.status}`);
+  }
+  switch (resposta.status) {
+    case "CANCELED":
+      await encerrarIntencao(intencao, "CANCELADO", motivo, "CHECKOUT_CANCELADO", "CLIENTE");
+      return "CANCELADO";
+    case "EXPIRED":
+      await encerrarIntencao(intencao, "EXPIRADO", "o Asaas informou que o Checkout já expirou", "CHECKOUT_EXPIRADO", "SISTEMA");
+      return "EXPIRADO";
+    case "PAID":
+      await marcarCheckoutPago(intencao, new Date(), "RESPOSTA_CANCELAMENTO");
+      throw new LicencaErro("Seu pagamento já foi concluído e está sendo confirmado pelo Asaas. Aguarde alguns minutos e atualize a tela.", "CHECKOUT_PAGO_AGUARDANDO");
+    case "ACTIVE":
+      return naoConfirmado("o Checkout continua ativo");
+    default:
+      await encerrarIntencao(intencao, "INCERTO", "resposta do cancelamento sem status reconhecido; resultado incerto", "CHECKOUT_CANCELAMENTO_INCERTO", "SISTEMA");
+      throw new LicencaErro("Não foi possível confirmar o encerramento do pagamento anterior. A troca de plano fica indisponível até a sessão expirar ou o suporte conferir.", "CHECKOUT_INCERTO");
+  }
+}
+
+/**
+ * Registra que o Checkout foi PAGO (CHECKOUT_PAID ou resposta PAID do cancelamento). Nunca fere o índice de "em andamento": se a intenção
+ * já não ocupava a vaga (cancelada/expirada/abandonada) e existe outra em andamento, o evento vira PENDÊNCIA e a intenção nova não é tocada.
+ * O pagamento do Checkout, sozinho, não cria contrato, não quita parcela e não libera acesso.
+ */
+async function marcarCheckoutPago(intencao: LicencaCheckout, instante: Date, origem: string, eventoId?: string | null): Promise<"PAGO" | "PENDENCIA" | "SEM_MUDANCA"> {
+  if (["PAGO", "CONCLUIDO", "PENDENTE_CONCILIACAO"].includes(intencao.status)) return "SEM_MUDANCA";
+  const emAndamento = ["CRIANDO", "ABERTO", "INCERTO"].includes(intencao.status);
+  const pendencia = async () => {
+    const r = await registrarPendencia(prisma, {
+      chave: `pago-antigo:${intencao.id}`,
+      tipo: "CHECKOUT_PAGO_INTENCAO_SUBSTITUIDA",
+      organizacaoId: intencao.organizacao_id,
+      intencaoId: intencao.id,
+      asaasCheckoutId: intencao.asaas_checkout_id,
+      checkoutSession: intencao.asaas_checkout_id,
+      asaasEventId: eventoId ?? null,
+      eventoTipo: "CHECKOUT_PAID",
+      motivo: `Um Checkout antigo (${intencao.status}) foi pago depois de a contratação ter sido substituída por outra. Nada foi alterado na contratação atual; aguarda conferência do suporte.`,
+      detalhes: { statusAnterior: intencao.status, plano: intencao.plano_codigo, origem },
+      ocorridaEm: instante,
+    });
+    if (r.criada) await registrarHistorico(prisma, { organizacaoId: intencao.organizacao_id, tipo: "ACAO", origem: "WEBHOOK", acao: "CHECKOUT_PAGO_TARDIO", motivo: `Checkout ${intencao.status} foi pago depois de substituído: pendência de conciliação aberta. A contratação atual não foi alterada.`, detalhes: { intencaoId: intencao.id } });
+    return "PENDENCIA" as const;
+  };
+  if (!emAndamento) {
+    const outra = await prisma.licencaCheckout.findFirst({ where: { organizacao_id: intencao.organizacao_id, id: { not: intencao.id }, status: { in: [...EM_ANDAMENTO] } }, select: { id: true } });
+    if (outra) return pendencia();
+  }
+  try {
+    const r = await prisma.licencaCheckout.updateMany({ where: { id: intencao.id, status: { in: ["CRIANDO", "ABERTO", "INCERTO", "ABANDONADO", "EXPIRADO", "CANCELADO"] } }, data: { status: "PAGO", ultimo_evento_em: instante } });
+    if (r.count !== 1) return "SEM_MUDANCA";
+    await registrarHistorico(prisma, { organizacaoId: intencao.organizacao_id, tipo: "ACAO", origem: "WEBHOOK", acao: "CHECKOUT_PAGO", motivo: `${origem}: checkout ${intencao.status} → PAGO (ainda sem confirmação de cobrança)` });
+    return "PAGO";
+  } catch (e) {
+    // outra intenção ocupou a vaga entre a consulta e a gravação (índice parcial): o evento não se perde nem derruba o processamento
+    if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") return pendencia();
+    throw e;
+  }
 }
 
 /** O cliente desiste da contratação em andamento (o checkout é cancelado no Asaas; nada foi contratado nem cobrado). */
@@ -233,7 +400,7 @@ export async function cancelarCheckoutDoCliente(p: { organizacaoId: string; api?
   await encerrarCheckoutsAbandonados(prisma, p.organizacaoId, p.agora ?? new Date());
   const intencao = await prisma.licencaCheckout.findFirst({ where: { organizacao_id: p.organizacaoId, status: "ABERTO" } });
   if (!intencao) throw new LicencaErro("Não há contratação em andamento para cancelar.", "SEM_CHECKOUT");
-  await cancelarCheckoutAberto(intencao, api, "cancelado pelo cliente");
+  await cancelarCheckoutAberto(intencao, api, "cancelado pelo cliente", p.agora ?? new Date());
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +417,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const txt = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null);
 
 export async function tratarEventoDeCheckout(
-  evento: { event: string; checkout?: { id?: unknown; link?: unknown; externalReference?: unknown } },
+  evento: { id?: string; event: string; checkout?: { id?: unknown; link?: unknown; externalReference?: unknown } },
   instante: Date,
   opcoes: { api?: AsaasApi } = {}
 ): Promise<ResultadoCheckoutEvento> {
@@ -275,10 +442,22 @@ export async function tratarEventoDeCheckout(
     case "CHECKOUT_CREATED":
       if (["CRIANDO", "INCERTO"].includes(status)) dados.status = "ABERTO";
       break;
-    case "CHECKOUT_PAID":
+    case "CHECKOUT_PAID": {
       // O pagamento do checkout adianta a contratação, mas NÃO quita parcela (isso é evento de cobrança) e nunca é desfeito por evento atrasado.
-      if (descartado.includes(status)) dados.status = "PAGO";
+      // De uma intenção que não ocupa mais a vaga (substituída) com outra em andamento, vira pendência e NÃO toca na intenção nova.
+      if (descartado.includes(status)) {
+        const r = await marcarCheckoutPago(intencao, instante, evento.event, evento.id ?? null);
+        if (r === "PENDENCIA") {
+          await prisma.licencaCheckout.update({ where: { id: intencao.id }, data: dados });
+          return { status: "PROCESSADO", detalhe: "checkout antigo pago: pendência de conciliação criada" };
+        }
+        if (r === "PAGO") {
+          await prisma.licencaCheckout.update({ where: { id: intencao.id }, data: dados });
+          return { status: "PROCESSADO", detalhe: "checkout → PAGO" };
+        }
+      }
       break;
+    }
     case "CHECKOUT_CANCELED":
       if (descartado.includes(status) && status !== "ABANDONADO") dados.status = "CANCELADO";
       break;
@@ -310,24 +489,34 @@ export interface AssinaturaDoEvento {
   externalReference?: string | null;
 }
 
+/** Cobrança que acompanha a assinatura (PAYMENT_*): quando a assinatura vira pendência, a cobrança é associada a ela. */
+export interface CobrancaDoEvento {
+  id: string;
+  status: string;
+  valorCentavos: number | null;
+  evento: string;
+}
+
 /**
  * Liga uma assinatura criada pelo Asaas à intenção de checkout e cria o contrato + as cobranças internas. Idempotente.
- * NAO_NOSSA = não pertence a nenhuma intenção recente (nenhuma chamada ao Asaas é feita se não há intenção pendente).
+ * NAO_NOSSA = não pertence a nenhuma intenção nossa (nenhuma chamada ao Asaas é feita se não há intenção pendente).
+ * PENDENCIA = a assinatura é comprovadamente de um Checkout NOSSO (checkoutSession/referência), mas NÃO pode virar contrato sozinha
+ * (já existe contrato vigente, valor ou ciclo divergentes, ou a intenção é antiga demais): fica uma pendência de conciliação, nunca um descarte.
  */
 export async function vincularAssinaturaDoCheckout(
   sub: AssinaturaDoEvento,
-  opcoes: { api?: AsaasApi; agora?: Date } = {}
-): Promise<{ resultado: "VINCULADA" | "JA_VINCULADA" | "NAO_NOSSA" | "ERRO"; detalhe: string; assinaturaId?: string }> {
+  opcoes: { api?: AsaasApi; agora?: Date; cobranca?: CobrancaDoEvento; eventoId?: string | null; eventoTipo?: string | null } = {}
+): Promise<{ resultado: "VINCULADA" | "JA_VINCULADA" | "NAO_NOSSA" | "ERRO" | "PENDENCIA"; detalhe: string; assinaturaId?: string }> {
   const agora = opcoes.agora ?? new Date();
   if (await prisma.contrato.findUnique({ where: { asaas_subscription_id: sub.id }, select: { id: true } })) return { resultado: "JA_VINCULADA", detalhe: "assinatura já vinculada" };
   // Assinatura que já foi do contrato (substituída por uma regularização): nunca é ligada de novo.
   if (await prisma.contratoAssinaturaAsaas.findUnique({ where: { asaas_subscription_id: sub.id }, select: { id: true } })) return { resultado: "JA_VINCULADA", detalhe: "assinatura já registrada no histórico do contrato" };
 
-  const desde = new Date(agora.getTime() - JANELA_VINCULO_DIAS * 86_400_000);
-  const candidatas = await prisma.licencaCheckout.findMany({ where: { contrato_id: null, status: { in: PODE_RECEBER_ASSINATURA }, created_at: { gte: desde } } });
-  if (candidatas.length === 0) return { resultado: "NAO_NOSSA", detalhe: "nenhuma contratação por checkout em andamento" };
+  // Sem corte por idade: uma assinatura de Checkout nosso NUNCA é ignorada só porque a intenção é antiga (a decisão fica abaixo).
+  if (!(await haCheckoutPendente(agora))) return { resultado: "NAO_NOSSA", detalhe: "nenhuma contratação por checkout em andamento" };
+  const achar = (where: Prisma.LicencaCheckoutWhereInput) => prisma.licencaCheckout.findFirst({ where: { contrato_id: null, status: { in: PODE_RECEBER_ASSINATURA }, ...where } });
 
-  let intencao = (sub.externalReference && UUID.test(sub.externalReference) ? candidatas.find((c) => c.id === sub.externalReference) : undefined) ?? null;
+  let intencao = sub.externalReference && UUID.test(sub.externalReference) ? await achar({ id: sub.externalReference }) : null;
   let valor = sub.value ?? null;
   let cliente = sub.customer ?? null;
   let ciclo = sub.cycle ?? null;
@@ -337,8 +526,8 @@ export async function vincularAssinaturaDoCheckout(
     if (!api) return { resultado: "ERRO", detalhe: "não foi possível identificar a que contratação a assinatura pertence (Asaas não configurado)" };
     try {
       const det = await api.obterAssinatura(sub.id);
-      const porSessao = det.checkoutSession ? candidatas.find((c) => c.asaas_checkout_id === det.checkoutSession) : undefined;
-      const porRef = det.externalReference && UUID.test(det.externalReference) ? candidatas.find((c) => c.id === det.externalReference) : undefined;
+      const porSessao = det.checkoutSession ? await achar({ asaas_checkout_id: det.checkoutSession }) : null;
+      const porRef = det.externalReference && UUID.test(det.externalReference) ? await achar({ id: det.externalReference }) : null;
       intencao = porSessao ?? porRef ?? null;
       // Sem `checkoutSession` (nem referência nossa) NÃO existe vínculo seguro: nada é associado por CPF, valor ou horário. O evento fica em
       // ERRO (pendente), é reprocessado pela rotina e a conciliação pela API tenta de novo — nunca vira "não é nossa" por engano.
@@ -352,6 +541,19 @@ export async function vincularAssinaturaDoCheckout(
       return { resultado: "ERRO", detalhe: e instanceof AsaasErro ? `não foi possível consultar a assinatura no Asaas: ${e.message}` : "falha ao consultar a assinatura no Asaas" };
     }
     if (!intencao) return { resultado: "NAO_NOSSA", detalhe: "assinatura de outro checkout" };
+  }
+
+  const ocorrencia = { asaasEventId: opcoes.eventoId ?? null, eventoTipo: opcoes.eventoTipo ?? null, ocorridaEm: agora };
+  const comCobranca = async (chave: string) => {
+    if (opcoes.cobranca) await associarCobrancaAPendencia(prisma, chave, opcoes.cobranca);
+  };
+  // Intenção antiga demais para virar contrato sozinha (a âncora e o cronograma seriam de uma data muito anterior): pendência, nunca descarte.
+  if (agora.getTime() - intencao.created_at.getTime() > JANELA_VINCULO_DIAS * 86_400_000) {
+    const chave = `sub-fora-janela:${sub.id}`;
+    const r = await registrarPendencia(prisma, { chave, tipo: "ASSINATURA_FORA_DA_JANELA", organizacaoId: intencao.organizacao_id, intencaoId: intencao.id, asaasCheckoutId: intencao.asaas_checkout_id, checkoutSession: intencao.asaas_checkout_id, asaasSubscriptionId: sub.id, ...ocorrencia, motivo: `Assinatura de um Checkout nosso (${intencao.status}) chegou mais de ${JANELA_VINCULO_DIAS} dias depois da intenção: não foi transformada em contrato automaticamente. Aguarda decisão do suporte.`, detalhes: { plano: intencao.plano_codigo, statusIntencao: intencao.status, valorEsperadoCentavos: intencao.valor_centavos } });
+    if (r.criada) await registrarHistorico(prisma, { organizacaoId: intencao.organizacao_id, tipo: "ACAO", origem: "WEBHOOK", acao: "ASSINATURA_FORA_DA_JANELA", motivo: `A assinatura ${sub.id.slice(0, 12)}… do Checkout ${intencao.status} chegou depois da janela de ${JANELA_VINCULO_DIAS} dias: pendência de conciliação aberta, nenhum contrato criado.`, detalhes: { intencaoId: intencao.id } });
+    await comCobranca(chave);
+    return { resultado: "PENDENCIA", detalhe: "assinatura fora da janela de vínculo: pendência de conciliação" };
   }
 
   // Valor e ciclo precisam bater com o que o SERVIDOR decidiu: nada de assinatura "parecida" cria contrato.
@@ -368,14 +570,19 @@ export async function vincularAssinaturaDoCheckout(
   }
   const centavos = Math.round(valor * 100);
   if (centavos !== intencao.valor_centavos || (ciclo !== null && ciclo !== "MONTHLY")) {
-    await registrarHistorico(prisma, {
-      organizacaoId: intencao.organizacao_id,
-      tipo: "ACAO",
-      origem: "WEBHOOK",
-      acao: "ASSINATURA_DIVERGENTE",
-      motivo: `A assinatura ${sub.id.slice(0, 12)}… tem valor/ciclo diferente do contratado (${centavos} × ${intencao.valor_centavos} centavos, ciclo ${ciclo ?? "?"}). Nenhum contrato foi criado: revisão manual.`,
-    });
-    return { resultado: "ERRO", detalhe: `valor ou ciclo da assinatura diferente do contratado (${centavos} × ${intencao.valor_centavos} centavos)` };
+    const chave = `sub-divergente:${sub.id}`;
+    const r = await registrarPendencia(prisma, { chave, tipo: "ASSINATURA_DIVERGENTE", organizacaoId: intencao.organizacao_id, intencaoId: intencao.id, asaasCheckoutId: intencao.asaas_checkout_id, checkoutSession: intencao.asaas_checkout_id, asaasSubscriptionId: sub.id, ...ocorrencia, motivo: `A assinatura tem valor/ciclo diferente do contratado (${centavos} × ${intencao.valor_centavos} centavos, ciclo ${ciclo ?? "?"}). Nenhum contrato foi criado. Aguarda decisão do suporte.`, detalhes: { valorAsaasCentavos: centavos, valorEsperadoCentavos: intencao.valor_centavos, ciclo: ciclo ?? null } });
+    if (r.criada) {
+      await registrarHistorico(prisma, {
+        organizacaoId: intencao.organizacao_id,
+        tipo: "ACAO",
+        origem: "WEBHOOK",
+        acao: "ASSINATURA_DIVERGENTE",
+        motivo: `A assinatura ${sub.id.slice(0, 12)}… tem valor/ciclo diferente do contratado (${centavos} × ${intencao.valor_centavos} centavos, ciclo ${ciclo ?? "?"}). Nenhum contrato foi criado: pendência de conciliação aberta.`,
+      });
+    }
+    await comCobranca(chave);
+    return { resultado: "PENDENCIA", detalhe: `valor ou ciclo da assinatura diferente do contratado (${centavos} × ${intencao.valor_centavos} centavos): pendência de conciliação` };
   }
 
   if (intencao.finalidade === "REGULARIZACAO") {
@@ -390,7 +597,14 @@ export async function vincularAssinaturaDoCheckout(
     if (atual.contrato_id) return { jaTinha: true as const };
     if (await tx.contrato.findUnique({ where: { asaas_subscription_id: sub.id }, select: { id: true } })) return { jaTinha: true as const };
     const vigente = await tx.assinatura.findFirst({ where: { organizacao_id: atual.organizacao_id, estado: { notIn: ["CANCELADA", "ENCERRADA"] } } });
-    if (vigente) throw new LicencaErro("Já existe uma assinatura vigente para esta organização; a assinatura do Checkout precisa de revisão manual.", "JA_ASSINANTE");
+    if (vigente) {
+      // Já há contrato vigente: nenhum contrato novo, nenhum acesso novo e o pagamento NÃO é descartado: pendência para decisão do suporte.
+      const chave = `sub-vigente:${sub.id}`;
+      const r = await registrarPendencia(tx, { chave, tipo: "ASSINATURA_COM_CONTRATO_VIGENTE", organizacaoId: atual.organizacao_id, intencaoId: atual.id, asaasCheckoutId: atual.asaas_checkout_id, checkoutSession: atual.asaas_checkout_id, asaasSubscriptionId: sub.id, ...ocorrencia, motivo: "Chegou uma assinatura de outro Checkout nosso, mas a organização já tem contrato vigente. Nenhum contrato novo foi criado e nada foi cobrado ou estornado pelo sistema. Aguarda decisão do suporte.", detalhes: { plano: atual.plano_codigo, statusIntencao: atual.status, valorEsperadoCentavos: atual.valor_centavos } });
+      await tx.licencaCheckout.updateMany({ where: { id: atual.id, status: { in: [...EM_ANDAMENTO] } }, data: { status: "PENDENTE_CONCILIACAO", motivo: "assinatura em conflito com contrato vigente; pendência de conciliação" } });
+      if (r.criada) await registrarHistorico(tx, { organizacaoId: atual.organizacao_id, tipo: "ACAO", origem: "WEBHOOK", acao: "ASSINATURA_COM_CONTRATO_VIGENTE", motivo: `A assinatura ${sub.id.slice(0, 12)}… do Checkout ${atual.status} chegou com contrato vigente: pendência de conciliação aberta. Contrato, parcela e acesso não foram alterados.`, detalhes: { intencaoId: atual.id } });
+      return { conflito: chave };
+    }
     const plano = await tx.plano.findUniqueOrThrow({ where: { codigo: atual.plano_codigo } });
     const assinatura = await tx.assinatura.create({ data: { organizacao_id: atual.organizacao_id, plano_id: plano.id, estado: "AGUARDANDO_PAGAMENTO", asaas_customer_id: cliente } });
     const contrato = await criarContratoComCobrancas(tx, {
@@ -434,7 +648,16 @@ export async function vincularAssinaturaDoCheckout(
   });
 
   if ("erro" in criado) return { resultado: "ERRO", detalhe: criado.erro };
+  if ("conflito" in criado) {
+    await comCobranca(criado.conflito as string);
+    return { resultado: "PENDENCIA", detalhe: "contrato vigente já existe: pendência de conciliação criada" };
+  }
   if (criado.jaTinha) return { resultado: "JA_VINCULADA", detalhe: "contratação já concluída" };
+  // Se esta intenção já estava sinalizada (pagamento sem contrato / pago depois de substituída), o contrato chegou: o suporte vê no histórico.
+  for (const chave of [`pago-sem-contrato:${alvo.id}`, `pago-antigo:${alvo.id}`]) {
+    const p = await prisma.pendenciaConciliacao.findUnique({ where: { chave }, select: { id: true, situacao: true } });
+    if (p) await prisma.pendenciaConciliacaoHistorico.create({ data: { pendencia_id: p.id, acao: "COBRANCA_ASSOCIADA", detalhes: { contratoCriadoDaAssinatura: sub.id.slice(0, 12), observacao: "a assinatura chegou e o contrato foi criado; confira e encerre a pendência" } } });
+  }
 
   // Traz as cobranças geradas pelo Asaas (links, vencimentos reais) e aplica o limite de 12 do Plano A. Falha não é erro.
   const apiConc = opcoes.api ?? (configAsaas().configurado ? criarAsaasApi() : null);
@@ -444,14 +667,20 @@ export async function vincularAssinaturaDoCheckout(
   // (se a conciliação acima já verificou, não repete: o intervalo mínimo entre tentativas vale também aqui)
   const contratoCriado = await prisma.contrato.findUnique({ where: { asaas_subscription_id: sub.id }, select: { id: true, limite_asaas_verificado_em: true } });
   if (contratoCriado && !contratoCriado.limite_asaas_verificado_em) await garantirLimiteDoContrato(contratoCriado.id, { api: apiConc ?? undefined, agora }).catch(() => undefined);
+  // O contrato nasceu de ESTA intenção: se a organização tem outra sessão de Checkout ainda aberta (ex.: a antiga foi paga depois de o cliente
+  // escolher outro plano), ela é encerrada no Asaas, para não haver duas sessões pagáveis. Melhor esforço: se não for confirmado, um pagamento
+  // posterior dela cai na regra de conflito (pendência) e nunca vira um segundo contrato.
+  if (apiConc) {
+    const outras = await prisma.licencaCheckout.findMany({ where: { organizacao_id: alvo.organizacao_id, id: { not: alvo.id }, status: "ABERTO" } });
+    for (const o of outras) await cancelarCheckoutAberto(o, apiConc, "contrato criado por outro Checkout da mesma organização", agora).catch(() => undefined);
+  }
   await persistirAvaliacao(criado.assinaturaId, "WEBHOOK", agora);
   return { resultado: "VINCULADA", detalhe: "contrato criado a partir do checkout", assinaturaId: criado.assinaturaId };
 }
 
-/** Existe contratação por checkout que ainda pode receber uma assinatura? (evita chamar o Asaas por assinaturas alheias) */
-export async function haCheckoutPendente(agora: Date = new Date()): Promise<boolean> {
-  const desde = new Date(agora.getTime() - JANELA_VINCULO_DIAS * 86_400_000);
-  return (await prisma.licencaCheckout.count({ where: { contrato_id: null, status: { in: PODE_RECEBER_ASSINATURA }, created_at: { gte: desde } } })) > 0;
+/** Existe intenção por checkout que ainda pode receber uma assinatura? (evita chamar o Asaas por assinaturas alheias; sem corte por idade) */
+export async function haCheckoutPendente(_agora: Date = new Date()): Promise<boolean> {
+  return (await prisma.licencaCheckout.count({ where: { contrato_id: null, status: { in: PODE_RECEBER_ASSINATURA } } })) > 0;
 }
 
 export async function checkoutEmAndamento(organizacaoId: string, agora: Date = new Date()) {

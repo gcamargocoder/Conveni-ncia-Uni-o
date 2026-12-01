@@ -48,7 +48,7 @@ export function validarCorpoWebhook(corpo: unknown): ResultadoValidacao {
   if (typeof corpo !== "object" || corpo === null || Array.isArray(corpo)) return { ok: false, motivo: "corpo não é um objeto" };
   const c = corpo as Record<string, unknown>;
   if (typeof c.id !== "string" || c.id.length === 0 || c.id.length > 200) return { ok: false, motivo: "id do evento ausente ou inválido" };
-  if (typeof c.event !== "string" || !/^[A-Z_]{3,80}$/.test(c.event)) return { ok: false, motivo: "tipo do evento ausente ou inválido" };
+  if (typeof c.event !== "string" || !/^[A-Z0-9_]{3,80}$/.test(c.event)) return { ok: false, motivo: "tipo do evento ausente ou inválido" };
   if (c.payment !== undefined && (typeof c.payment !== "object" || c.payment === null)) return { ok: false, motivo: "payment inválido" };
   return { ok: true, evento: c as unknown as EventoAsaasBruto };
 }

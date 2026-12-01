@@ -8,6 +8,7 @@ import { persistirAvaliacao, registrarHistorico } from "./nucleo";
 import { haCheckoutPendente, tratarEventoDeCheckout, vincularAssinaturaDoCheckout } from "./checkout.service";
 import { registrarInterrupcao } from "./regularizacao.service";
 import type { AsaasApi } from "./asaas.client";
+import { logLicenca } from "@/lib/licenca/log";
 
 /** Dependências injetáveis (testes): o cliente do Asaas usado para resolver a que contratação uma assinatura pertence. */
 export interface OpcoesWebhook {
@@ -100,9 +101,15 @@ export async function receberWebhook(tokenRecebido: string | null, corpoBruto: s
  * Reprocessa eventos que terminaram em ERRO (ex.: o Asaas estava fora do ar quando precisamos resolver a que contratação uma assinatura
  * pertence). O Asaas só reenvia quando NÃO recebe 200; como respondemos 200 após gravar, a retomada é nossa. Seguro: tudo é idempotente.
  */
-export async function reprocessarEventosComErro(opcoes: OpcoesWebhook & { limite?: number } = {}): Promise<number> {
+export async function reprocessarEventosComErro(opcoes: OpcoesWebhook & { limite?: number; agora?: Date } = {}): Promise<number> {
+  // Também retoma eventos que ficaram "RECEBIDO" (o processo morreu depois de gravar e antes de processar) há mais de 10 minutos.
+  const paradoDesde = new Date((opcoes.agora ?? new Date()).getTime() - 10 * 60_000);
   const eventos = await prisma.eventoAsaas.findMany({
-    where: { status: "ERRO", tentativas: { lt: 20 }, OR: [{ tipo: { startsWith: "CHECKOUT_" } }, { tipo: { startsWith: "SUBSCRIPTION_" } }, { tipo: { startsWith: "PAYMENT_" } }] },
+    where: {
+      tentativas: { lt: 20 },
+      OR: [{ status: "ERRO" }, { status: "RECEBIDO", recebido_em: { lt: paradoDesde } }],
+      AND: [{ OR: [{ tipo: { startsWith: "CHECKOUT_" } }, { tipo: { startsWith: "SUBSCRIPTION_" } }, { tipo: { startsWith: "PAYMENT_" } }] }],
+    },
     orderBy: { recebido_em: "asc" },
     take: opcoes.limite ?? 20,
     select: { id: true },
@@ -129,10 +136,13 @@ export async function processarEventoGravado(eventoId: string, opcoes: OpcoesWeb
     status = "ERRO";
     erro = (e as Error).message.slice(0, 500);
   }
-  await prisma.eventoAsaas.update({
+  const atualizado = await prisma.eventoAsaas.update({
     where: { id: eventoId },
     data: { status, erro, tentativas: { increment: 1 }, processado_em: status === "ERRO" ? null : new Date() },
+    select: { tentativas: true },
   });
+  // Log estruturado, correlacionado pelo id do evento do Asaas e pelo recurso (sem payload, sem dados pessoais).
+  logLicenca(status === "ERRO" ? "warn" : "info", "webhook_asaas_processado", { eventoId: gravado.asaas_event_id, eventoTipo: gravado.tipo, status, tentativas: atualizado.tentativas, ...(gravado.tipo.startsWith("PAYMENT_") ? { paymentId: gravado.recurso_id } : gravado.tipo.startsWith("SUBSCRIPTION_") ? { subscriptionId: gravado.recurso_id } : { checkoutId: gravado.recurso_id }) });
   return status;
 }
 
@@ -148,10 +158,11 @@ async function tratarEvento(evento: EventoAsaasBruto, instante: Date, opcoes: Op
     if (!id) return { status: "ERRO", detalhe: "SUBSCRIPTION_CREATED sem id da assinatura" };
     const r = await vincularAssinaturaDoCheckout(
       { id, customer: typeof s?.customer === "string" ? s.customer : null, value: typeof s?.value === "number" ? s.value : null, cycle: typeof s?.cycle === "string" ? s.cycle : null, externalReference: typeof s?.externalReference === "string" ? s.externalReference : null },
-      { api: opcoes.api, agora: instante }
+      { api: opcoes.api, agora: instante, eventoId: evento.id, eventoTipo: evento.event }
     );
     if (r.resultado === "ERRO") return { status: "ERRO", detalhe: r.detalhe };
-    return { status: r.resultado === "VINCULADA" ? "PROCESSADO" : "IGNORADO", detalhe: r.detalhe };
+    // PENDENCIA = assinatura de Checkout nosso que não vira contrato sozinha: fica registrada para o suporte (evento tratado, nada perdido)
+    return { status: r.resultado === "VINCULADA" || r.resultado === "PENDENCIA" ? "PROCESSADO" : "IGNORADO", detalhe: r.detalhe };
   }
 
   if (evento.event.startsWith("PAYMENT_")) {
@@ -160,8 +171,13 @@ async function tratarEvento(evento: EventoAsaasBruto, instante: Date, opcoes: Op
     // Cobrança de uma assinatura que ainda não está ligada a contrato: se há contratação por Checkout pendente, a ligação vem primeiro
     // (o evento de cobrança pode chegar ANTES do SUBSCRIPTION_CREATED). Sem como resolver ⇒ ERRO (reprocessável), nunca "não é nossa" por engano.
     if (pag.subscription && (await haCheckoutPendente()) && !(await prisma.contrato.findUnique({ where: { asaas_subscription_id: pag.subscription }, select: { id: true } }))) {
-      const v2 = await vincularAssinaturaDoCheckout({ id: pag.subscription }, { api: opcoes.api, agora: instante });
+      const v2 = await vincularAssinaturaDoCheckout(
+        { id: pag.subscription },
+        { api: opcoes.api, agora: instante, eventoId: evento.id, eventoTipo: evento.event, cobranca: { id: pag.id, status: pag.status, valorCentavos: pag.value === null ? null : Math.round(pag.value * 100), evento: evento.event } }
+      );
       if (v2.resultado === "ERRO") return { status: "ERRO", detalhe: v2.detalhe };
+      // A cobrança é de uma assinatura em pendência de conciliação: foi associada à pendência; NÃO toca parcela, contrato nem acesso.
+      if (v2.resultado === "PENDENCIA") return { status: "PROCESSADO", detalhe: v2.detalhe };
     }
     const acao = acaoDoEventoDeCobranca(evento.event, pag.status);
     const r = await aplicarPagamento(pag, acao, instante);

@@ -3,7 +3,7 @@ import type { Assinatura, Cobranca, Contrato, LicencaCortesia, LicencaInterrupca
 import { prisma } from "../prisma/client";
 import { hojeLocal } from "@/lib/utils/fuso";
 import { avaliarLicenca, type EntradaPolitica, type ResultadoPolitica, type ConfigPolitica } from "@/lib/licenca/politica";
-import { notificacoesDevidas, type ContextoNotificacao, type NotificacaoDevida } from "@/lib/licenca/notificacoes";
+import { notificacoesDevidas, pagamentoInicialEmConfirmacao, type ContextoNotificacao, type NotificacaoDevida } from "@/lib/licenca/notificacoes";
 import { VALIDADE_CONCILIACAO_MS, configAsaas } from "@/lib/licenca/config";
 
 /** Núcleo do licenciamento: leitura do contexto, avaliação pela política e persistência (sob trava) do estado. */
@@ -111,9 +111,12 @@ export function statusDoContrato(c: Contrato, cobrancas: Cobranca[], hoje: strin
 }
 
 /** Dados que as notificações precisam além do estado: cobrança em aberto e nome da empresa. */
-export function contextoNotificacao(ctx: ContextoLicenca, contrato: Contrato, r: ResultadoPolitica, organizacao?: string): ContextoNotificacao {
+export function contextoNotificacao(ctx: ContextoLicenca, contrato: Contrato, r: ResultadoPolitica, organizacao?: string, agora: Date = new Date()): ContextoNotificacao {
   const cob = r.cobrancaEmAbertoId ? ctx.cobrancas.find((c) => c.id === r.cobrancaEmAbertoId) : undefined;
   return {
+    pagamentoInicialEmConfirmacao: cob
+      ? pagamentoInicialEmConfirmacao({ numeroParcela: cob.numero_parcela, status: cob.status, vencimento: iso(cob.vencimento), contratoInicio: iso(contrato.inicio), cicloNumero: contrato.ciclo_numero, contratoCriadoEm: contrato.created_at, agora })
+      : false,
     contratoId: contrato.id,
     contratoTipo: contrato.tipo as "ANUAL" | "MENSAL",
     organizacao,
@@ -198,7 +201,7 @@ export async function persistirAvaliacao(assinaturaId: string, origem: OrigemHis
   const ctx0 = await carregarContextoDaAssinatura(prisma, assinaturaId);
   if (!ctx0) return { semAssinatura: true, resultado: null, contexto: null, contrato: null, hoje: hojeLocal(agora) };
   const av0 = avaliarContexto(ctx0, agora);
-  if (!av0.resultado || !av0.contrato || !(await precisaPersistir(ctx0, av0))) return av0;
+  if (!av0.resultado || !av0.contrato || !(await precisaPersistir(ctx0, av0, agora))) return av0;
 
   return prisma.$transaction(async (tx) => {
     await travarAssinatura(tx, assinaturaId);
@@ -239,16 +242,16 @@ export async function persistirAvaliacao(assinaturaId: string, origem: OrigemHis
       }
     }
     const org = r.cobrancaEmAbertoId || r.interrupcao ? await tx.organizacao.findUnique({ where: { id: ctx.assinatura.organizacao_id }, select: { nome: true } }) : null;
-    await criarNotificacoes(tx, ctx, notificacoesDevidas(r, contextoNotificacao(ctx, av.contrato, r, org?.nome)));
+    await criarNotificacoes(tx, ctx, notificacoesDevidas(r, contextoNotificacao(ctx, av.contrato, r, org?.nome, agora)));
     return { ...av, contexto: (await carregarContextoDaAssinatura(tx, assinaturaId))! };
   });
 }
 
-async function precisaPersistir(ctx: ContextoLicenca, av: AvaliacaoLicenca): Promise<boolean> {
+async function precisaPersistir(ctx: ContextoLicenca, av: AvaliacaoLicenca, agora: Date): Promise<boolean> {
   const r = av.resultado!;
   if (ctx.assinatura.estado !== r.estado) return true;
   if (ctx.contratos.some((c) => statusDoContrato(c, ctx.cobrancas, av.hoje) !== c.status)) return true;
-  const devidas = notificacoesDevidas(r, contextoNotificacao(ctx, av.contrato!, r));
+  const devidas = notificacoesDevidas(r, contextoNotificacao(ctx, av.contrato!, r, undefined, agora));
   if (devidas.length === 0) return false;
   // Consulta barata: só abre transação se alguma notificação ainda não existe.
   const existentes = await prisma.licencaNotificacao.count({ where: { assinatura_id: ctx.assinatura.id, chave: { in: devidas.map((d) => d.chave) } } });

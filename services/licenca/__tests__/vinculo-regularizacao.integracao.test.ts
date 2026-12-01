@@ -17,6 +17,26 @@ vi.mock("next/headers", () => ({
   headers: async () => ({ get: (n: string) => ambiente.cabecalhos.get(n.toLowerCase()) ?? null }),
 }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+// created_at do contrato é carimbado pelo motor do Prisma com o relógio REAL (o Date simulado não o alcança). Para os testes da cobrança inicial,
+// cuja regra compara "agora" com created_at, o carimbo passa a vir do relógio simulado (só nesses testes; nenhum código de produção muda).
+const relogioContrato = vi.hoisted(() => ({ simulado: false }));
+vi.mock("@/services/prisma/client", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/services/prisma/client")>();
+  return {
+    ...real,
+    prisma: real.prisma.$extends({
+      query: {
+        contrato: {
+          create({ args, query }) {
+            const data = args.data as { created_at?: Date };
+            if (relogioContrato.simulado && data.created_at === undefined) data.created_at = new Date();
+            return query(args);
+          },
+        },
+      },
+    }),
+  };
+});
 vi.mock("next/navigation", () => ({
   redirect: (d: string) => {
     throw new Error(`REDIRECT:${d}`);
@@ -39,6 +59,7 @@ import { iniciarCheckout } from "../checkout.service";
 import { iniciarCheckoutRegularizacao } from "../regularizacao-checkout.service";
 import { regularizarRecorrenciaAction } from "@/lib/licenca/actions";
 import { receberWebhook, reprocessarEventosComErro } from "../webhook.service";
+import { persistirAvaliacao } from "../nucleo";
 import { conciliarAssinatura } from "../conciliacao.service";
 import { garantirLimiteDoContrato, reverificarLimitesPendentes } from "../limite-asaas.service";
 import { avaliarInterrupcoesAbertas, registrarInterrupcao } from "../regularizacao.service";
@@ -96,7 +117,9 @@ class FakeAsaas implements AsaasApi {
     this.checkouts.push({ id, entrada });
     return { id, link: `https://sandbox.asaas.com/checkoutSession/show/${id}`, status: "ACTIVE" };
   }
-  async cancelarCheckout() {}
+  async cancelarCheckout() {
+    return { status: "CANCELED" };
+  }
   async obterAssinatura(id: string) {
     this.gets++;
     if (this.falhaObter) throw this.falhaObter;
@@ -777,9 +800,10 @@ describe("Checkout de regularização: nova assinatura ligada ao MESMO contrato 
     const ck = await checkoutDe("REGULARIZACAO");
     api.detalhes.set("sub_valor_errado", detalheNovo("sub_valor_errado", ck.asaas_checkout_id, 100));
     const r = await eventoCriada("sub_valor_errado", 1, stamp("2026-03-20", "11:00:00"));
-    expect(r).toMatchObject({ http: 200, status: "erro_registrado" });
+    expect(r).toMatchObject({ http: 200, status: "processado" }); // vira pendência de conciliação (não é reprocessado em vão)
     expect((await prisma.contrato.findUniqueOrThrow({ where: { id: c.contratoId } })).asaas_subscription_id).toBe(c.subId);
     expect(await historico("ASSINATURA_DIVERGENTE")).toBe(1);
+    expect(await prisma.pendenciaConciliacao.count({ where: { tipo: "ASSINATURA_DIVERGENTE", asaas_subscription_id: "sub_valor_errado" } })).toBe(1);
   });
 
   it("os 7 dias seguem valendo com o Checkout de regularização aberto e SEM pagamento: liberado até o 7º dia, suspenso no 8º (28/03), dívida e parcelas preservadas", async () => {
@@ -833,5 +857,96 @@ describe("Checkout de regularização: nova assinatura ligada ao MESMO contrato 
     const r = await regularizarRecorrenciaAction();
     expect(r.sucesso).toBe(false);
     expect(r.erro).toMatch(/Asaas ainda não configurada/);
+  });
+});
+
+// =========================================================================== cobrança INICIAL: aviso de pendência adiado
+// Comprovado no Sandbox (2026-11-30): o Checkout cria a cobrança 1 e a confirma ~1 s depois. O aviso "pagamento pendente" não pode sair nesse intervalo.
+describe("cobrança INICIAL da contratação: aviso de pendência adiado enquanto o Checkout confirma; recorrentes e atrasos seguem avisando", () => {
+  const V = V_MENSAL / 100;
+  /** Contrata no dia fixo do relógio simulado; o created_at do contrato vem desse mesmo relógio (ver relogioContrato): nada depende do relógio real. */
+  async function contratarAgora() {
+    const dia = "2026-03-04";
+    const c = await contratar("MENSAL", { dia });
+    return { c, dia };
+  }
+  beforeEach(() => {
+    relogioContrato.simulado = true;
+  });
+  afterEach(() => {
+    relogioContrato.simulado = false;
+  });
+  const criadaHa = (contratoId: string, ms: number) => prisma.contrato.update({ where: { id: contratoId }, data: { created_at: new Date(Date.now() - ms) } });
+  const confirmadas = () => prisma.cobranca.count({ where: { status: "CONFIRMADA" } });
+
+  it("1) pagamento inicial CONFIRMADO: nenhum aviso de pendência; só a confirmação; repetir o webhook não duplica nada", async () => {
+    const { c, dia } = await contratarAgora();
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(0); // logo após o SUBSCRIPTION_CREATED (cobrança 1 já existe, pendente)
+    expect(await estado(c.assinaturaId)).toBe("PAGAMENTO_PENDENTE"); // a política não mudou: o estado continua o mesmo
+    await eventoPagamento(c.subId, V, "pay_ini_1", dia, stamp(dia, "00:00:01"), "PAYMENT_CREATED", "PENDING", "evt_ini_criada");
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(0);
+    const ok = await eventoPagamento(c.subId, V, "pay_ini_1", dia, stamp(dia, "00:00:02"), "PAYMENT_CONFIRMED", "CONFIRMED", "evt_ini_ok");
+    expect(ok).toMatchObject({ http: 200, status: "processado" });
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(0);
+    expect(await notifs("PAGAMENTO_CONFIRMADO")).toBe(1);
+    expect(await estado(c.assinaturaId)).toBe("ATIVA");
+    // repetição do mesmo evento e outro evento do mesmo pagamento (RECEIVED): nada em duplicidade
+    expect(await eventoPagamento(c.subId, V, "pay_ini_1", dia, stamp(dia, "00:00:02"), "PAYMENT_CONFIRMED", "CONFIRMED", "evt_ini_ok")).toMatchObject({ http: 200, status: "duplicado" });
+    await eventoPagamento(c.subId, V, "pay_ini_1", dia, stamp(dia, "00:00:03"), "PAYMENT_RECEIVED", "RECEIVED");
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(0);
+    expect(await notifs("PAGAMENTO_CONFIRMADO")).toBe(1);
+    expect(await confirmadas()).toBe(1);
+  });
+
+  it("2) pagamento inicial que PERMANECE pendente: sem aviso na janela; depois dela o aviso nasce UMA vez; a confirmação posterior não duplica", async () => {
+    const { c, dia } = await contratarAgora();
+    await eventoPagamento(c.subId, V, "pay_ini_2", dia, stamp(dia, "00:00:01"), "PAYMENT_CREATED", "PENDING", "evt_ini2_criada");
+    await criadaHa(c.contratoId, 14 * 60 * 1000); // ainda dentro da janela de 15 min
+    await persistirAvaliacao(c.assinaturaId, "SISTEMA");
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(0);
+    await criadaHa(c.contratoId, 16 * 60 * 1000); // janela vencida e a cobrança continua pendente: o aviso legítimo nasce
+    await persistirAvaliacao(c.assinaturaId, "SISTEMA");
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(1);
+    // reavaliar e repetir o webhook: a chave `venc:{cobrança}` impede um segundo aviso
+    await persistirAvaliacao(c.assinaturaId, "SISTEMA");
+    await eventoPagamento(c.subId, V, "pay_ini_2", dia, stamp(dia, "00:00:01"), "PAYMENT_CREATED", "PENDING", "evt_ini2_criada");
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(1);
+    expect((await parcelas(c.contratoId))[0].status).toBe("PENDENTE");
+    // 4) confirmação posterior: confirma uma única vez, regulariza e o aviso anterior permanece como histórico
+    await eventoPagamento(c.subId, V, "pay_ini_2", dia, stamp(dia, "00:00:05"), "PAYMENT_CONFIRMED", "CONFIRMED", "evt_ini2_ok");
+    await eventoPagamento(c.subId, V, "pay_ini_2", dia, stamp(dia, "00:00:05"), "PAYMENT_CONFIRMED", "CONFIRMED", "evt_ini2_ok");
+    expect(await notifs("PAGAMENTO_CONFIRMADO")).toBe(1);
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(1);
+    expect(await estado(c.assinaturaId)).toBe("ATIVA");
+    expect(await confirmadas()).toBe(1);
+  });
+
+  it("3) cobrança RECORRENTE pendente (parcela 2) continua avisando normalmente, uma vez; a confirmação posterior não duplica", async () => {
+    const { c, dia } = await contratarAgora();
+    await eventoPagamento(c.subId, V, "pay_rec_1", dia, stamp(dia, "00:00:01"), "PAYMENT_CONFIRMED", "CONFIRMED", "evt_rec_1");
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(0);
+    const venc2 = (await parcelas(c.contratoId))[1].vencimento.toISOString().slice(0, 10);
+    hoje(venc2); // chegou o dia do vencimento da parcela 2
+    await criadaHa(c.contratoId, 1000); // contrato "recém-criado" de propósito: o que exclui a recorrente é ser a parcela 2, não a idade
+    await eventoPagamento(c.subId, V, "pay_rec_2", venc2, stamp(venc2, "09:00:00"), "PAYMENT_CREATED", "PENDING", "evt_rec_2c");
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(1);
+    await eventoPagamento(c.subId, V, "pay_rec_2", venc2, stamp(venc2, "09:00:00"), "PAYMENT_CREATED", "PENDING", "evt_rec_2c"); // repetido
+    await persistirAvaliacao(c.assinaturaId, "SISTEMA");
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(1);
+    await eventoPagamento(c.subId, V, "pay_rec_2", venc2, stamp(venc2, "10:00:00"), "PAYMENT_CONFIRMED", "CONFIRMED", "evt_rec_2ok");
+    expect(await notifs("PAGAMENTO_CONFIRMADO")).toBe(2);
+    expect(await confirmadas()).toBe(2);
+    expect(await estado(c.assinaturaId)).toBe("ATIVA");
+  });
+
+  it("atraso real da cobrança inicial NÃO é suprimido: depois do vencimento o segundo aviso e a inadimplência da plataforma nascem", async () => {
+    const { c, dia } = await contratarAgora();
+    await eventoPagamento(c.subId, V, "pay_ini_4", dia, stamp(dia, "00:00:01"), "PAYMENT_CREATED", "PENDING", "evt_ini4_criada");
+    const d3 = somarDiasIso(dia, 3);
+    hoje(d3);
+    await persistirAvaliacao(c.assinaturaId, "SISTEMA");
+    expect(await notifs("SEGUNDO_AVISO")).toBe(1);
+    expect(await notifs("INADIMPLENCIA_PLATAFORMA", "PLATAFORMA")).toBe(1);
+    expect(await notifs("PAGAMENTO_PENDENTE")).toBe(0); // o "vence hoje" já passou: o que vale agora é o atraso, e ele é avisado
   });
 });
