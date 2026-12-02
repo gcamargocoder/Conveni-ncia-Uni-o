@@ -95,6 +95,7 @@ class FakeAsaas implements AsaasApi {
   async cancelarCheckout(id: string) {
     this.chamadas++;
     if (!this.checkouts.find((c) => c.id === id)) throw new AsaasErro("não encontrado", 404, false);
+    return { status: "CANCELED" };
   }
   async atualizarAssinatura(): Promise<never> {
     throw new AsaasErro("atualização de assinatura não simulada neste teste", 404, false);

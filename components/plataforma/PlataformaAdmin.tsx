@@ -20,6 +20,7 @@ import {
 import { dataBr, reais, ROTULO_ESTADO } from "@/components/assinatura/formatacao";
 import { ContratosPlataforma } from "./ContratosPlataforma";
 import { FinanceiroPlataforma } from "./FinanceiroPlataforma";
+import { PendenciasPlataforma } from "./PendenciasPlataforma";
 
 type Dados = NonNullable<Awaited<ReturnType<typeof listarPlataformaAction>>>;
 type AcaoModal = { tipo: "SUSPENDER" | "LIBERAR" | "REMOVER" | "CANCELAMENTO" | "CORTESIA"; assinaturaId: string; titulo: string; cobrancaId?: string };
@@ -206,6 +207,7 @@ export function PlataformaAdmin() {
 
       {dados?.planos && <Planos planos={dados.planos} onSalvo={carregar} />}
 
+      {dados && <PendenciasPlataforma />}
       {dados?.assinaturas && <ContratosPlataforma assinaturas={dados.assinaturas.map((x) => ({ assinaturaId: x.assinaturaId, organizacao: x.organizacao, plano: x.plano }))} />}
       {dados?.assinaturas && <FinanceiroPlataforma assinaturas={dados.assinaturas.map((x) => ({ assinaturaId: x.assinaturaId, organizacao: x.organizacao, plano: x.plano }))} />}
 

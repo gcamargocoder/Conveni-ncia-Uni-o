@@ -16,6 +16,8 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
   ({ rotulo, erro, className = "", id, type, value, onFocus, onBlur, onChange, ...props }, ref) => {
     const idGerado = useId();
     const inputId = id ?? idGerado;
+    // junta o aria-describedby do chamador com o id do erro (o atributo vem DEPOIS do spread para não ser sobrescrito)
+    const descritoPor = [props["aria-describedby"], erro ? `${inputId}-erro` : undefined].filter(Boolean).join(" ") || undefined;
     const ehNumerico = type === "number";
     const focado = useRef(false);
 
@@ -82,8 +84,13 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
           `}
           aria-invalid={!!erro}
           {...props}
+          aria-describedby={descritoPor}
         />
-        {erro && <p className="text-danger-600 text-sm">{erro}</p>}
+        {erro && (
+          <p id={`${inputId}-erro`} className="text-danger-600 text-sm">
+            {erro}
+          </p>
+        )}
       </div>
     );
   }

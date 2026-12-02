@@ -54,9 +54,36 @@ export interface CobrancaNotificacao {
   status: string;
 }
 
+/**
+ * Tempo, após a criação do contrato, em que a cobrança INICIAL (parcela 1 do ciclo 1, vencida no dia da contratação) ainda é
+ * considerada "em confirmação": o Checkout hospedado cria a cobrança e a confirma em seguida (no Sandbox, ~1 s depois; o evento de
+ * criação chega antes do de confirmação). Dentro dessa janela o aviso "pagamento pendente" é adiado; passada a janela, a mesma
+ * chave `venc:{cobrança}` nasce normalmente (nada é suprimido, só adiado).
+ */
+export const JANELA_CONFIRMACAO_INICIAL_MS = 15 * 60 * 1000;
+/** Defasagem aceita entre o relógio da aplicação e o do banco (que carimba `created_at`): `agora` até 1 min ANTES da criação ainda conta como "recém-criado". */
+export const DEFASAGEM_RELOGIO_MS = 60 * 1000;
+
+/** A cobrança é a INICIAL da contratação e o pagamento dela ainda está dentro da janela de confirmação? */
+export function pagamentoInicialEmConfirmacao(p: {
+  numeroParcela: number;
+  status: string;
+  vencimento: string;
+  contratoInicio: string;
+  cicloNumero: number;
+  contratoCriadoEm: Date;
+  agora: Date;
+}): boolean {
+  if (p.numeroParcela !== 1 || p.cicloNumero !== 1 || p.status !== "PENDENTE" || p.vencimento !== p.contratoInicio) return false;
+  const decorrido = p.agora.getTime() - p.contratoCriadoEm.getTime();
+  return decorrido >= -DEFASAGEM_RELOGIO_MS && decorrido <= JANELA_CONFIRMACAO_INICIAL_MS;
+}
+
 export interface ContextoNotificacao {
   contratoId: string;
   contratoTipo: "ANUAL" | "MENSAL";
+  /** A cobrança em aberto é a inicial da contratação e ainda está sendo confirmada: não avisar "pendente" ainda. */
+  pagamentoInicialEmConfirmacao?: boolean;
   /** Cobrança em aberto (a que decide o atraso), quando existir. */
   cobranca?: CobrancaNotificacao | null;
   /** Nome da empresa/cliente, para a notificação da plataforma. */
@@ -81,7 +108,7 @@ export function notificacoesDevidas(r: ResultadoPolitica, ctx: ContextoNotificac
   const c = ctx.cobranca ?? null;
   const parcela = c ? `parcela ${c.numero_parcela} (vencimento ${dataBR(c.vencimento)}, ${reais(c.valor_centavos)})` : "mensalidade";
 
-  if (cob && r.estado === "PAGAMENTO_PENDENTE") {
+  if (cob && r.estado === "PAGAMENTO_PENDENTE" && !ctx.pagamentoInicialEmConfirmacao) {
     out.push({
       tipo: "PAGAMENTO_PENDENTE",
       chave: `venc:${cob}`,

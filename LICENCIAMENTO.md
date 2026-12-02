@@ -5,7 +5,7 @@ dados de licenciamento. O único ponto de contato é a **porta de entrada** (`ve
 `exigirSessao` para páginas), que consulta a licença e, se ela estiver suspensa, recusa a operação **sem apagar nada**.
 
 > **Estado desta entrega: tudo LOCAL, não publicado.** O bloqueio vem **DESLIGADO** (`LICENCIAMENTO_ATIVO` ausente) e os dois
-> planos nascem **sem preço**. Publicar não muda o comportamento atual da loja até alguém ligar o bloqueio e definir os valores.
+> planos nascem **sem preço**. Publicar não muda o comportamento atual da loja até alguém ligar o bloqueio e cadastrar os valores já definidos (painel SYSGC).
 
 ## Visão geral
 
@@ -53,9 +53,9 @@ ficam em `lib/licenca/contrato.ts` (`ROTULO_PLANO`); `planos.nome` no banco não
     (`CONFIRMED`/`RECEIVED`, valor conferido) ou a conciliação quitam parcela e liberam acesso.
   - Uma tentativa por organização (índice parcial no banco + trava); cliques repetidos devolvem o mesmo link; timeout deixa o resultado **INCERTO** e bloqueia nova tentativa até a expiração.
 - A criação direta de assinatura (`integrarContrato`, `billingType: UNDEFINED`) **continua no código** (renovação do Plano A e retomada) mas **não é mais usada na contratação pela tela**.
-- **Preços**: não existem no projeto nem na documentação comercial. `planos.valor_centavos = NULL` ⇒ plano **indisponível** para contratação
-  ("valor a definir"). Quem define é o administrador da plataforma, com justificativa e auditoria. Contratos já feitos guardam **snapshot** do valor.
-- **Taxa de implantação/adesão**: existe apenas o campo `planos.adesao_centavos` (separado da mensalidade, nunca somado). **Não há cobrança de adesão nesta versão.**
+- **Preços**: definidos pelo responsável — **ANUAL R$ 309,90/mês (12 cobranças, total R$ 3.718,80)** e **MENSAL R$ 299,90/mês (recorrência contínua)** —, mas **não ficam no código nem em seed**: `planos.valor_centavos = NULL` ⇒ plano **indisponível** até o administrador da plataforma cadastrá-los no painel
+  (com justificativa e auditoria; procedimento em `PUBLICACAO_LICENCIAMENTO.md`, seção 8). Contratos já feitos guardam **snapshot** do valor.
+- **Taxa de implantação/adesão**: existe apenas o campo `planos.adesao_centavos` (separado da mensalidade, nunca somado). **Não há taxa de adesão nem de implantação (decisão do responsável): o campo fica vazio e nada é cobrado além da mensalidade.**
 
 ### Vencimentos: o dia da contratação é a âncora
 
@@ -187,6 +187,15 @@ Quando o Asaas informa `SUBSCRIPTION_DELETED`/`SUBSCRIPTION_INACTIVATED` (ou a c
 - A mensagem ao usuário é **sempre a mesma e genérica** ("não foi possível confirmar com segurança o seu cadastro de cobrança… fale com o suporte"): não revela se o cadastro é de outra organização. O motivo exato fica só no registro interno (`licenca_checkouts.motivo` e histórico `CHECKOUT_CLIENTE_BLOQUEADO`).
 - **Consequência operacional:** um cliente que já exista no Asaas **sem** vínculo no nosso banco (por exemplo, cadastrado à mão) é bloqueado e precisa do suporte. O sistema **nunca cria, completa, corrige nem apaga cadastros do Asaas** para resolver isso; os cadastros de teste do Sandbox (`cus_000010177371` e os dois dos Checkouts pagos) não são alterados.
 
+### Ciclo de vida do Checkout: cancelamento, troca de plano, expiração, pagamento tardio e pendências de conciliação
+Medido no Sandbox em 01/12/2026 (`evidencias/checkout-cancelamento-sandbox-2026-12-01/`): `POST /checkouts/{id}/cancel` devolve **200 com `status: CANCELED`** num Checkout ativo, **400 `invalid_action`** ("não está ativo") num Checkout já cancelado **ou** já pago (sem distinguir), **404** para id desconhecido; não existe `GET` do Checkout. Não foi comprovado o que o cliente vê na página depois do cancelamento nem se uma sessão já aberta no navegador ainda aceitaria pagamento (precisa de navegador).
+- **Cancelamento seguro** (`cancelarCheckoutAberto`): só marca `CANCELADO` com 200 `CANCELED`; 200 `EXPIRED` → `EXPIRADO`; 400 `invalid_action` → `ABANDONADO` (a sessão não aceita mais pagamento; o desfecho real vem pelos eventos); 200 `PAID` → intenção `PAGO` e erro ao cliente (não é cancelamento); 200 `ACTIVE`, 404 ou outro erro → a intenção **continua como estava** e a troca fica indisponível; rede, timeout, 429, 5xx ou resposta sem status → `INCERTO` (bloqueia a substituição até expirar).
+- **Troca de plano**: a tela pede confirmação, encerra o pagamento atual e só depois deixa escolher o novo plano; o servidor só cria a nova intenção depois do encerramento confirmado (índice parcial e trava inalterados). Nunca há duas sessões potencialmente pagáveis para a mesma contratação.
+- **Expiração sem webhook**: `ABERTO`/`INCERTO` com o prazo (60 min) vencido há mais de 1 min vira `EXPIRADO` sozinho (o `CHECKOUT_EXPIRED` que chegar depois é inofensivo); nenhuma chamada de cancelamento é feita numa sessão vencida; a tela nunca oferece o link vencido e mostra a data/hora de expiração em horário de Brasília.
+- **Pagamento tardio** (`CHECKOUT_PAID` ou assinatura de Checkout nosso): a intenção original é achada por identificador confiável (`checkoutSession`/referência), nunca por CPF, valor ou horário. Sem contrato vigente e dentro de 3 dias, o contrato nasce da intenção original (aceite preservado); a sessão aberta que sobrar é encerrada. `CHECKOUT_PAID` de intenção antiga com outra em andamento não fere o índice nem derruba o processamento: vira pendência.
+- **Pendência de conciliação** (`pendencias_conciliacao` + `pendencias_conciliacao_historico`): ocorrência que envolve dinheiro e não vira contrato sozinha — assinatura de Checkout nosso com **contrato vigente**, **fora da janela de 3 dias**, **valor/ciclo divergente**, Checkout antigo **pago depois de substituído**, ou `CHECKOUT_PAID` **sem assinatura/cobrança por 60 min** (`LICENCA_PAGO_SEM_CONTRATO_MIN`, 1 a 10080). Idempotente (chave única), nada é descartado. O sistema **não estorna, não cancela, não cobra, não cria contrato e não libera acesso**: o administrador da plataforma inicia a análise e registra decisão + justificativa (mín. 10 caracteres) no painel `/plataforma`; o banco recusa encerrar sem isso e o histórico é só de acréscimo. Pendências de pagamento sem contrato impedem **nova contratação** enquanto abertas (evita cobrança em duplicidade); o cliente só vê "pagamento em análise pelo suporte", sem acusação de inadimplência nem detalhes do Asaas.
+- Intenção `PAGO` sem contrato após o prazo → `PENDENTE_CONCILIACAO` (libera o índice de "em andamento", mas ainda recebe a assinatura se ela chegar).
+
 ### Checkout de regularização (nova recorrência do MESMO contrato)
 
 `iniciarCheckoutRegularizacao` (`services/licenca/regularizacao-checkout.service.ts`; ação `regularizarRecorrenciaAction`, só administrador da loja, funciona com a assinatura suspensa):
@@ -307,6 +316,7 @@ ações (só administrador da plataforma, responsável = sessão): `lib/platafor
 | `ASAAS_AMBIENTE` | `sandbox` (padrão) ou `production` | homologação: sandbox · produção: `production` |
 | `ASAAS_API_KEY` | chave da API (segredo) | sandbox: chave de sandbox · produção: chave de produção |
 | `ASAAS_WEBHOOK_TOKEN` | token do webhook, 32–255 caracteres (segredo; não pode ser a API key) | ambos |
+| `LICENCA_PAGO_SEM_CONTRATO_MIN` | opcional: minutos de espera pela assinatura depois do `CHECKOUT_PAID` antes de abrir a pendência de conciliação (1 a 10080; padrão 60) | ambos |
 | `PLATAFORMA_ADMIN_EMAILS` | e-mails (vírgula) autorizados a administrar a **plataforma** — segunda barreira: o e-mail também precisa ser de um administrador ativo da plataforma (tabela própria). Sem a variável, ninguém acessa | ambos |
 
 ## O que depende de configuração de conta no Asaas
@@ -319,9 +329,35 @@ ações (só administrador da plataforma, responsável = sessão): `lib/platafor
 
 > **Sandbox:** roteiro de validação, auditoria da documentação do Asaas, variáveis e webhook local em [`SANDBOX_ASAAS.md`](SANDBOX_ASAAS.md). A integração **não está homologada**.
 
+## Operação: rotina diária, monitoramento e recuperação (implementado no código; AGENDAMENTO em produção NÃO configurado)
+**Rotina** (`npm run licenca:rotina` → `services/licenca/rotina.service.ts`; idempotente, pode rodar várias vezes por dia; cada etapa é isolada). Etapas:
+1. reprocessa eventos do Asaas em `ERRO` (até 20 tentativas) **e** eventos `RECEBIDO` parados há mais de 10 min (o processo morreu antes de processar);
+2. resolve Checkouts: expira os vencidos sem depender do `CHECKOUT_EXPIRED` e abre a pendência de conciliação dos `CHECKOUT_PAID` sem assinatura/cobrança (`LICENCA_PAGO_SEM_CONTRATO_MIN`, padrão 60);
+3. repete a verificação do limite de 12 cobranças do Plano A ainda não confirmada;
+4. aplica o prazo de regularização de 7 dias da recorrência interrompida;
+5. reavalia todas as assinaturas vigentes (vencimentos, tolerância de 7 dias, suspensão no 8º dia, avisos, pagamento pendente, encerramento do Plano A e a carência de 10 dias dele);
+6. **monitora**: conta as pendências de conciliação em aberto (alerta a partir de 3 dias parada), eventos que esgotaram as 20 tentativas e a **fila de webhook do Asaas** (`GET /v3/webhooks`: interrompida ou desabilitada).
+Saída: resumo em JSON com `alertas` (pedem atenção humana) e `erros`. **Código de saída 1** quando há `erros` — inclusive os problemas CRÍTICOS: fila do Asaas interrompida e evento que esgotou as tentativas —, para o agendador sinalizar falha. Cada execução também grava uma linha de log estruturada.
+
+**Agendamento futuro no Railway (não feito):** criar um serviço **Cron** no mesmo projeto, com o mesmo repositório e as mesmas variáveis do serviço web (`DATABASE_URL`, `ASAAS_*`, `APP_URL`), comando `npm run licenca:rotina` e uma expressão como `0 11 * * *` (UTC; 08:00 em São Paulo); considerar uma segunda execução de manhã/tarde (a rotina é idempotente). Configurar o alerta de falha de execução do cron. Nada disso foi criado nem executado em produção.
+
+**Logs estruturados** (`lib/licenca/log.ts`): uma linha JSON por ocorrência (`modulo: "licenca"`, `evento`, nível), com os campos de correlação `intencaoId`, `checkoutId`, `subscriptionId`, `paymentId`, `eventoId` (id do evento do Asaas), `pendenciaId`, `organizacaoId`. Lista fechada de campos: nunca segredos, tokens, documentos, e-mails, telefones, endereços ou dados de cartão. Eventos principais: `webhook_asaas_processado`, `pendencia_conciliacao_aberta`, `checkout_encerrado`, `rotina_diaria`. Em testes fica em silêncio (`LICENCA_LOG=1` liga).
+
+**Webhook do Asaas — o que a documentação diz e como o sistema se comporta** (referências abaixo): qualquer resposta que não seja 2xx é falha e entra no ciclo de reenvio; após **15 falhas consecutivas a fila é interrompida** e os eventos ficam guardados por **14 dias**; a reativação é feita no painel do Asaas ou pela API depois de corrigir o endpoint. O endpoint responde 200 para o que ficou gravado (processado, ignorado, duplicado ou com erro registrado), 401 sem o token, 400 para corpo sem `id`/`event` válidos e 5xx se não conseguiu gravar. A rotina avisa quando a fila foi interrompida. Campos novos no payload são tolerados.
+
+**Referências oficiais consultadas** (lidas em 01/12/2026): [Checkout — cancelar](https://docs.asaas.com/reference/cancelar-um-checkout) · [FAQ do Checkout](https://docs.asaas.com/docs/asaas-checkout-faq) · [Eventos do Checkout](https://docs.asaas.com/docs/eventos-para-checkout) · [Sobre os webhooks](https://docs.asaas.com/docs/sobre-os-webhooks) · [Tipos de envio](https://docs.asaas.com/docs/tipos-de-envio) · [Fila pausada](https://docs.asaas.com/docs/fila-pausada) · [Penalização de filas](https://docs.asaas.com/docs/penaliza%C3%A7%C3%A3o-de-filas) · [Eventos de assinaturas](https://docs.asaas.com/docs/eventos-para-assinaturas) · [Eventos de cobranças](https://docs.asaas.com/docs/webhook-para-cobrancas) · [Cobrança via cartão](https://docs.asaas.com/docs/cobrancas-via-cartao-de-credito) · [Cartões de teste](https://docs.asaas.com/docs/testando-pagamento-com-cart%C3%A3o-de-cr%C3%A9dito).
+
+**Limitações conhecidas (não bloqueiam a incorporação à branch principal):**
+- O cancelamento de Checkout foi medido no Sandbox; **não** foi comprovado, por falta de navegador, o que o cliente vê depois de cancelar nem se uma sessão já aberta ainda aceitaria pagamento (`evidencias/checkout-cancelamento-sandbox-2026-12-01/`). O sistema não depende disso: pagamento posterior vira pendência.
+- Toda assinatura/cobrança desconhecida que chega enquanto existir uma intenção sem contrato dispara uma consulta ao Asaas para saber de que Checkout ela é (conta dedicada ao licenciamento; custo baixo). Se a conta passar a ter outras cobranças, avaliar um cache.
+- Um corpo de webhook sem `id` ou `event` válidos recebe 400 e, repetido 15 vezes, interrompe a fila: a documentação diz que campos novos são tolerados e o código os tolera, mas um evento do Asaas sem `id` não é tratável.
+- O redelivery real do Asaas, a recusa de cartão em renovação e a tela após cancelamento seguem não comprovados em ambiente real.
+
+> **Roteiro de publicação** (ordem, backup, Cron, Asaas de produção, rollback do código e do banco): [`PUBLICACAO_LICENCIAMENTO.md`](PUBLICACAO_LICENCIAMENTO.md).
+
 ## Checklist antes de ativar em produção (nada disto foi feito)
 
-1. Definir e aprovar **preços** dos dois planos (e se haverá taxa de adesão e como será cobrada).
+1. ~~Definir preços~~ **Definidos** (ANUAL R$ 309,90 × 12; MENSAL R$ 299,90 contínuo; sem taxa de adesão): falta só **cadastrá-los no painel** após a publicação (`PUBLICACAO_LICENCIAMENTO.md`, seção 8).
 2. Revisar o **texto das condições contratuais** (`components/assinatura/formatacao.ts`; hoje é texto-base) e as regras de **cancelamento antecipado do anual** e de **multa/saldo** (nada é calculado automaticamente).
 3. Validar comercialmente a **tolerância de 7 dias** (já implementada para os dois planos) e a **carência de 10 dias após o fim do contrato do Plano A**.
    Decidir como o cliente **trocará o cartão** (hoje só pelo link da fatura do Asaas; a troca pela API exigiria o cartão passar pelo servidor) e validar no **sandbox** o comportamento de cartão recusado (tentativas, status, notificações do Asaas).

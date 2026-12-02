@@ -84,7 +84,7 @@ export function FluxoContrato({ painel, ehAdmin }: { painel: Painel; ehAdmin: bo
   return (
     <Card className="flex flex-col gap-4">
       <h2 className="text-sm font-semibold text-slate-700">Escolha seu plano</h2>
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid gap-3 sm:grid-cols-2" role="group" aria-label="Planos disponíveis">
         {painel.planos.map((p) => (
           <button
             key={p.codigo}
@@ -148,14 +148,14 @@ export function EtapaContrato(p: {
       <LeituraContrato contrato={contrato} />
       <div className="flex flex-wrap gap-2">
         <Button variante="secondary" tamanho="sm" type="button" onClick={p.onBaixar} disabled={p.pendente}>
-          <Download className="w-4 h-4" /> Baixar este contrato (PDF)
+          <Download className="w-4 h-4" aria-hidden="true" /> Baixar este contrato (PDF)
         </Button>
         <Button variante="ghost" tamanho="sm" type="button" onClick={p.onVoltar} disabled={p.pendente}>
           Voltar e alterar dados ou plano
         </Button>
       </div>
       <label className="flex items-start gap-2 text-sm rounded-xl border border-slate-200 bg-slate-50 p-3">
-        <input type="checkbox" checked={p.aceite} onChange={(e) => p.onAceite(e.target.checked)} className="mt-1" data-testid="aceite-contrato" />
+        <input type="checkbox" checked={p.aceite} onChange={(e) => p.onAceite(e.target.checked)} className="mt-0.5 w-5 h-5 shrink-0" data-testid="aceite-contrato" />
         <span>{contrato.checkboxTexto}</span>
       </label>
       <Button disabled={!podeProsseguir(p.aceite, p.pendente)} carregando={p.pendente} onClick={p.onProsseguir} data-testid="botao-prosseguir">

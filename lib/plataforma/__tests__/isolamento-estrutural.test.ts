@@ -132,7 +132,7 @@ describe("toda entrada da plataforma tem guarda próprio no servidor", () => {
 
   it("as Server Actions da plataforma só são públicas no login e no logout; o resto chama verificarAcessoPlataforma() antes de qualquer dado", () => {
     const actions = listar(path.join(RAIZ, "lib/plataforma")).filter((a) => /^\s*["']use server["']/.test(ler(a)));
-    expect(actions.map(rel).sort()).toEqual(["lib/plataforma/assinaturas-actions.ts", "lib/plataforma/contratos-actions.ts", "lib/plataforma/financeiro-actions.ts", "lib/plataforma/sessao-actions.ts"]);
+    expect(actions.map(rel).sort()).toEqual(["lib/plataforma/assinaturas-actions.ts", "lib/plataforma/contratos-actions.ts", "lib/plataforma/financeiro-actions.ts", "lib/plataforma/pendencias-actions.ts", "lib/plataforma/sessao-actions.ts"]);
     const publicas = new Set(["loginPlataformaAction", "logoutPlataformaAction"]);
     let total = 0;
     for (const arquivo of actions) {
@@ -145,7 +145,7 @@ describe("toda entrada da plataforma tem guarda próprio no servidor", () => {
         expect(corpo.indexOf("verificarAcessoPlataforma()"), partes[i]).toBeLessThan(corpo.search(/await (?!verificarAcessoPlataforma)\w+\(/) === -1 ? Infinity : corpo.search(/await (?!verificarAcessoPlataforma)\w+\(/));
       }
     }
-    expect(total).toBeGreaterThanOrEqual(24); // 8 administrativas + 5 de contratos + 8 financeiras + login + logout + troca de senha
+    expect(total).toBeGreaterThanOrEqual(27); // 8 administrativas + 5 de contratos + 8 financeiras + 3 de pendências + login + logout + troca de senha
   });
 
   it("não existe rota de API da plataforma sem guarda: hoje não há nenhuma (qualquer uma nova cai no filtro do middleware e precisa do guarda)", () => {

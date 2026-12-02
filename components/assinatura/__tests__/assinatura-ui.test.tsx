@@ -213,6 +213,37 @@ describe("tela Assinatura — o que o cliente vê", () => {
     expect(html).not.toContain("Escolha seu plano");
     expect(html).not.toMatch(/ccv|cvv|número do cartão|type="password"/i);
   });
+  it("checkout aberto: mensagem NEUTRA (não afirma recusa), plano, validade em horário de Brasília, continuar e escolher outro plano (só admin)", () => {
+    const p = { ...painel(null), checkout: { status: "ABERTO" as const, planoCodigo: "MENSAL", link: "https://sandbox.asaas.com/checkoutSession/show/abc", expiraEm: "2026-03-04T16:00:00.000Z" } };
+    const html = render(p);
+    expect(html).toContain("O pagamento ainda não foi concluído. Se o cartão foi recusado, você pode tentar novamente no mesmo Checkout enquanto ele estiver válido.");
+    expect(html).toContain("Plano anual com recorrência contínua");
+    expect(html).toMatch(/Válido até [^<]*13:00 \(horário de Brasília\)/);
+    expect(html).toContain("Escolher outro plano");
+    expect(html).not.toMatch(/foi recusado pelo|recebemos a recusa|cartão recusado./i);
+    expect(render(p, false)).not.toContain("Escolher outro plano");
+  });
+  it("checkout vencido (link escondido): não oferece o link nem o botão de pagar; pede para atualizar", () => {
+    const p = { ...painel(null), checkout: { status: "ABERTO" as const, planoCodigo: "MENSAL", link: null, expiraEm: "2026-03-04T16:00:00.000Z", expirado: true } };
+    const html = render(p);
+    expect(html).toContain("checkout-expirando");
+    expect(html).not.toContain("Continuar para o pagamento");
+    expect(html).not.toContain("sandbox.asaas.com");
+  });
+  it("sessão expirada e encerrada: informa a expiração com data e hora, deixa escolher o plano de novo e não mostra link vencido", () => {
+    const html = render({ ...painel(null), checkoutExpirado: { planoCodigo: "MENSAL", expiraEm: "2026-03-04T16:00:00.000Z" } });
+    expect(html).toContain("checkout-expirado");
+    expect(html).toContain("Pagamento expirado");
+    expect(html).toContain("Escolha seu plano");
+    expect(html).not.toContain("Continuar para o pagamento");
+  });
+  it("pendência de conciliação: diz só que está em análise, sem acusar inadimplência, sem pedir novo pagamento, sem detalhes do Asaas e sem oferecer nova contratação", () => {
+    const html = render({ ...painel(null), pendenciaEmAnalise: true });
+    expect(html).toContain("pendencia-em-analise");
+    expect(html).toContain("Você não precisa pagar de novo por enquanto");
+    expect(html).not.toMatch(/inadimpl|sub_|pay_|chk_|checkoutSession/i);
+    expect(html).not.toContain("Escolha seu plano");
+  });
   it("checkout pago aguardando assinatura: informa que o acesso não muda; resultado incerto: pede para aguardar", () => {
     const pago = render({ ...painel(null), checkout: { status: "PAGO" as const, planoCodigo: "ANUAL", link: null, expiraEm: "2026-03-04T16:00:00.000Z" } });
     expect(pago).toContain("Seu acesso não muda até lá");

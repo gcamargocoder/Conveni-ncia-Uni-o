@@ -94,6 +94,7 @@ class FakeAsaas implements AsaasApi {
     const c = this.checkouts.find((x) => x.id === id);
     if (!c) throw new AsaasErro("não encontrado", 404, false);
     c.cancelado = true;
+    return { status: "CANCELED" };
   }
   /** Quando true o PUT é aceito (200) mas NÃO altera o que o Asaas guarda (simula limite que não "pega"). */
   ignorarPut = false;
@@ -1819,7 +1820,7 @@ describe("contratação pelo Asaas Checkout hospedado", () => {
       vi.setSystemTime(new Date("2026-03-04T15:00:00Z").getTime() + 100 * 60_000); // 60 min de validade + carência
       const r = await iniciar("MENSAL");
       expect(r.reaproveitado).toBe(false);
-      expect((await prisma.licencaCheckout.findFirstOrThrow({ where: { status: "ABANDONADO" } })).motivo).toMatch(/expirado/);
+      expect((await prisma.licencaCheckout.findFirstOrThrow({ where: { status: "EXPIRADO" } })).motivo).toMatch(/esgotado/); // expiração local: não depende do CHECKOUT_EXPIRED
     });
 
     it("checkout criado no Asaas cuja resposta se perdeu é recuperado pelo evento (externalReference) — sem criar outro", async () => {
@@ -1852,14 +1853,14 @@ describe("contratação pelo Asaas Checkout hospedado", () => {
   });
 
   describe("abandono, cancelamento e expiração: nada contratado, nenhuma dívida", () => {
-    it("checkout abandonado (sem eventos): depois da expiração vira ABANDONADO e não deixa contrato nem dívida", async () => {
+    it("checkout abandonado (sem eventos): depois da expiração vira EXPIRADO (sem depender do webhook) e não deixa contrato nem dívida", async () => {
       hoje("2026-03-04");
       await iniciar("MENSAL");
       await entrarComo("admin@loja.com");
       vi.setSystemTime(new Date("2026-03-04T15:00:00Z").getTime() + 100 * 60_000);
       const painel = await obterPainel();
       expect(painel.checkout).toBeNull();
-      expect((await intencao()).status).toBe("ABANDONADO");
+      expect((await intencao()).status).toBe("EXPIRADO");
       await semContrato();
       hoje("2026-04-30");
       await expect(iniciar("MENSAL")).resolves.toBeTruthy(); // sem DEBITO_PENDENTE: nunca houve parcela
@@ -1909,7 +1910,32 @@ describe("contratação pelo Asaas Checkout hospedado", () => {
       expect((await enviar(evCheckout("evt_p1", "CHECKOUT_PAID", i.asaas_checkout_id!))).http).toBe(200);
       expect((await intencao(i.id)).status).toBe("PAGO");
       await semContrato();
+      vi.setSystemTime(new Date("2026-03-04T13:10:00Z")); // 10 min depois do evento (10:00 em São Paulo): ainda dentro do prazo de espera
       await expect(iniciar("ANUAL")).rejects.toMatchObject({ codigo: "CHECKOUT_PAGO_AGUARDANDO" });
+      expect(await prisma.pendenciaConciliacao.count()).toBe(0);
+    });
+
+    it("CHECKOUT_PAID sem assinatura depois do prazo de espera: vira PENDÊNCIA (não bloqueia para sempre, não presume pagamento nem contrato)", async () => {
+      hoje("2026-03-04");
+      await iniciar("ANUAL");
+      const i = await intencao();
+      await enviar(evCheckout("evt_p2", "CHECKOUT_PAID", i.asaas_checkout_id!));
+      vi.setSystemTime(new Date("2026-03-04T14:30:00Z")); // 90 min depois do evento
+      await expect(iniciar("ANUAL")).rejects.toMatchObject({ codigo: "PAGAMENTO_EM_ANALISE" });
+      expect((await intencao(i.id)).status).toBe("PENDENTE_CONCILIACAO");
+      const pend = await prisma.pendenciaConciliacao.findMany();
+      expect(pend).toHaveLength(1);
+      expect(pend[0]).toMatchObject({ tipo: "CHECKOUT_PAGO_SEM_CONTRATO", situacao: "ABERTA", intencao_id: i.id, valor_centavos: null });
+      await semContrato();
+      // repetir a consulta não duplica a pendência
+      await expect(iniciar("ANUAL")).rejects.toMatchObject({ codigo: "PAGAMENTO_EM_ANALISE" });
+      expect(await prisma.pendenciaConciliacao.count()).toBe(1);
+      // se a assinatura chegar depois, o contrato nasce normalmente e a pendência registra isso (o suporte confere e encerra)
+      const sub = assinaturaCriada(i);
+      expect(await enviar(evSub("evt_p2s", sub, i.valor_centavos, { externalReference: i.id }))).toMatchObject({ http: 200, status: "processado" });
+      expect(await prisma.contrato.count()).toBe(1);
+      expect((await intencao(i.id)).status).toBe("CONCLUIDO");
+      expect(await prisma.pendenciaConciliacaoHistorico.count({ where: { acao: "COBRANCA_ASSOCIADA" } })).toBe(1);
     });
 
     it("SUBSCRIPTION_CREATED (com externalReference) cria o contrato do Plano A: 12 parcelas ancoradas, aceite e valor do servidor; parcela NÃO paga", async () => {
@@ -2004,9 +2030,12 @@ describe("contratação pelo Asaas Checkout hospedado", () => {
       const i = await intencao();
       const sub = assinaturaCriada(i, 100);
       const r = await enviar(evSub("evt_s1", sub, 100, { externalReference: i.id }));
-      expect(r).toMatchObject({ http: 200, status: "erro_registrado" });
+      expect(r).toMatchObject({ http: 200, status: "processado" }); // tratado: vira pendência de conciliação, nada se perde nem é reprocessado em vão
       await semContrato();
       expect(await prisma.licencaHistorico.count({ where: { acao: "ASSINATURA_DIVERGENTE" } })).toBe(1);
+      expect(await prisma.pendenciaConciliacao.findMany({ where: { tipo: "ASSINATURA_DIVERGENTE", asaas_subscription_id: sub } })).toHaveLength(1);
+      await enviar(evSub("evt_s1", sub, 100, { externalReference: i.id })); // mesmo evento repetido
+      expect(await prisma.pendenciaConciliacao.count()).toBe(1);
       const sub2 = assinaturaCriada(i);
       await enviar(JSON.stringify({ id: "evt_s2", event: "SUBSCRIPTION_CREATED", dateCreated: "2026-03-04 10:00:00", subscription: { id: sub2, value: VALOR_MENSAL / 100, cycle: "YEARLY", externalReference: i.id } }));
       await semContrato();

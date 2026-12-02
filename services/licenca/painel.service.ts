@@ -1,6 +1,7 @@
 import { prisma } from "../prisma/client";
 import { licenciamentoAtivo, configAsaas } from "@/lib/licenca/config";
 import { checkoutEmAndamento } from "./checkout.service";
+import { existePendenciaAberta } from "./pendencia.service";
 import { reprocessarEventosComErro } from "./webhook.service";
 import { diferencaDias, somarDiasIso } from "@/lib/licenca/cronograma";
 import { dentroDoArrependimento, DIAS_ARREPENDIMENTO } from "@/lib/contrato/regras";
@@ -107,7 +108,11 @@ export interface PainelAssinatura {
   /** Contratos aceitos desta organização (o mais recente é o vigente; os demais, o histórico). Sem o texto integral. */
   contratosAceitos: AceiteResumo[];
   /** Contratação pelo Checkout do Asaas em andamento (ainda NÃO é pagamento nem contrato). */
-  checkout: { status: "ABERTO" | "INCERTO" | "PAGO" | "CRIANDO"; planoCodigo: string; link: string | null; expiraEm: string } | null;
+  checkout: { status: "ABERTO" | "INCERTO" | "PAGO" | "CRIANDO"; planoCodigo: string; link: string | null; expiraEm: string; expirado?: boolean } | null;
+  /** Última tentativa de pagamento que expirou sem pagamento (últimas 24 h, sem assinatura): só informa e deixa contratar de novo. */
+  checkoutExpirado?: { planoCodigo: string; expiraEm: string } | null;
+  /** Há ocorrência financeira em análise pelo suporte (sem detalhes técnicos). O cliente NÃO é tratado como inadimplente por causa dela. */
+  pendenciaEmAnalise?: boolean;
 }
 
 export async function obterPainel(): Promise<PainelAssinatura> {
@@ -142,8 +147,17 @@ export async function obterPainel(): Promise<PainelAssinatura> {
   if (emAndamento) {
     if (configAsaas().configurado) await reprocessarEventosComErro().catch(() => 0);
     const atual = await checkoutEmAndamento(org.id).catch(() => null);
-    if (atual) base.checkout = { status: atual.status as "ABERTO" | "INCERTO" | "PAGO" | "CRIANDO", planoCodigo: atual.plano_codigo, link: atual.status === "ABERTO" ? atual.link : null, expiraEm: atual.expira_em.toISOString() };
+    if (atual) {
+      // O link de um Checkout vencido nunca é oferecido (o servidor também recusa; aqui só a tela).
+      const expirado = atual.expira_em.getTime() <= Date.now();
+      base.checkout = { status: atual.status as "ABERTO" | "INCERTO" | "PAGO" | "CRIANDO", planoCodigo: atual.plano_codigo, link: atual.status === "ABERTO" && !expirado ? atual.link : null, expiraEm: atual.expira_em.toISOString(), expirado };
+    }
   }
+  if (!base.checkout) {
+    const ultima = await prisma.licencaCheckout.findFirst({ where: { organizacao_id: org.id, finalidade: "CONTRATACAO", status: "EXPIRADO", expira_em: { gte: new Date(Date.now() - 24 * 3_600_000) } }, orderBy: { expira_em: "desc" }, select: { plano_codigo: true, expira_em: true } });
+    if (ultima) base.checkoutExpirado = { planoCodigo: ultima.plano_codigo, expiraEm: ultima.expira_em.toISOString() };
+  }
+  base.pendenciaEmAnalise = await existePendenciaAberta(prisma, org.id).catch(() => false);
 
   const av = await avaliarOrganizacao(org.id);
   const notifs = await prisma.licencaNotificacao.findMany({ where: { organizacao_id: org.id, destino: "CLIENTE" }, orderBy: { created_at: "desc" }, take: 30 });
