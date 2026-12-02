@@ -5,7 +5,7 @@ dados de licenciamento. O único ponto de contato é a **porta de entrada** (`ve
 `exigirSessao` para páginas), que consulta a licença e, se ela estiver suspensa, recusa a operação **sem apagar nada**.
 
 > **Estado desta entrega: tudo LOCAL, não publicado.** O bloqueio vem **DESLIGADO** (`LICENCIAMENTO_ATIVO` ausente) e os dois
-> planos nascem **sem preço**. Publicar não muda o comportamento atual da loja até alguém ligar o bloqueio e definir os valores.
+> planos nascem **sem preço**. Publicar não muda o comportamento atual da loja até alguém ligar o bloqueio e cadastrar os valores já definidos (painel SYSGC).
 
 ## Visão geral
 
@@ -53,9 +53,9 @@ ficam em `lib/licenca/contrato.ts` (`ROTULO_PLANO`); `planos.nome` no banco não
     (`CONFIRMED`/`RECEIVED`, valor conferido) ou a conciliação quitam parcela e liberam acesso.
   - Uma tentativa por organização (índice parcial no banco + trava); cliques repetidos devolvem o mesmo link; timeout deixa o resultado **INCERTO** e bloqueia nova tentativa até a expiração.
 - A criação direta de assinatura (`integrarContrato`, `billingType: UNDEFINED`) **continua no código** (renovação do Plano A e retomada) mas **não é mais usada na contratação pela tela**.
-- **Preços**: não existem no projeto nem na documentação comercial. `planos.valor_centavos = NULL` ⇒ plano **indisponível** para contratação
-  ("valor a definir"). Quem define é o administrador da plataforma, com justificativa e auditoria. Contratos já feitos guardam **snapshot** do valor.
-- **Taxa de implantação/adesão**: existe apenas o campo `planos.adesao_centavos` (separado da mensalidade, nunca somado). **Não há cobrança de adesão nesta versão.**
+- **Preços**: definidos pelo responsável — **ANUAL R$ 309,90/mês (12 cobranças, total R$ 3.718,80)** e **MENSAL R$ 299,90/mês (recorrência contínua)** —, mas **não ficam no código nem em seed**: `planos.valor_centavos = NULL` ⇒ plano **indisponível** até o administrador da plataforma cadastrá-los no painel
+  (com justificativa e auditoria; procedimento em `PUBLICACAO_LICENCIAMENTO.md`, seção 8). Contratos já feitos guardam **snapshot** do valor.
+- **Taxa de implantação/adesão**: existe apenas o campo `planos.adesao_centavos` (separado da mensalidade, nunca somado). **Não há taxa de adesão nem de implantação (decisão do responsável): o campo fica vazio e nada é cobrado além da mensalidade.**
 
 ### Vencimentos: o dia da contratação é a âncora
 
@@ -353,9 +353,11 @@ Saída: resumo em JSON com `alertas` (pedem atenção humana) e `erros`. **Códi
 - Um corpo de webhook sem `id` ou `event` válidos recebe 400 e, repetido 15 vezes, interrompe a fila: a documentação diz que campos novos são tolerados e o código os tolera, mas um evento do Asaas sem `id` não é tratável.
 - O redelivery real do Asaas, a recusa de cartão em renovação e a tela após cancelamento seguem não comprovados em ambiente real.
 
+> **Roteiro de publicação** (ordem, backup, Cron, Asaas de produção, rollback do código e do banco): [`PUBLICACAO_LICENCIAMENTO.md`](PUBLICACAO_LICENCIAMENTO.md).
+
 ## Checklist antes de ativar em produção (nada disto foi feito)
 
-1. Definir e aprovar **preços** dos dois planos (e se haverá taxa de adesão e como será cobrada).
+1. ~~Definir preços~~ **Definidos** (ANUAL R$ 309,90 × 12; MENSAL R$ 299,90 contínuo; sem taxa de adesão): falta só **cadastrá-los no painel** após a publicação (`PUBLICACAO_LICENCIAMENTO.md`, seção 8).
 2. Revisar o **texto das condições contratuais** (`components/assinatura/formatacao.ts`; hoje é texto-base) e as regras de **cancelamento antecipado do anual** e de **multa/saldo** (nada é calculado automaticamente).
 3. Validar comercialmente a **tolerância de 7 dias** (já implementada para os dois planos) e a **carência de 10 dias após o fim do contrato do Plano A**.
    Decidir como o cliente **trocará o cartão** (hoje só pelo link da fatura do Asaas; a troca pela API exigiria o cartão passar pelo servidor) e validar no **sandbox** o comportamento de cartão recusado (tentativas, status, notificações do Asaas).
