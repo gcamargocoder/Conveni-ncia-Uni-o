@@ -8,6 +8,8 @@ import { Input } from "@/components/ui/Input";
 import { useToast } from "@/components/ui/ToastProvider";
 import { LeituraContrato } from "@/components/contrato/LeituraContrato";
 import { baixarArquivoBase64 } from "@/components/contrato/baixar";
+import { Alert } from "@/components/ui/Alert";
+import { MENSAGEM_CONTRATACAO_FECHADA } from "@/lib/licenca/config";
 import { contratarPlanoAction } from "@/lib/licenca/actions";
 import { aceitarContratoAction, baixarPreviaContratoAction, prepararContratoAction } from "@/lib/licenca/contrato-actions";
 import type { PreviaContrato } from "@/services/licenca/aceite.service";
@@ -78,7 +80,7 @@ export function FluxoContrato({ painel, ehAdmin }: { painel: Painel; ehAdmin: bo
   const planoEscolhido = painel.planos.find((p) => p.codigo === plano) ?? null;
 
   if (contrato && plano && planoEscolhido) {
-    return <EtapaContrato contrato={contrato} aceite={aceite} pendente={pendente} onAceite={setAceite} onBaixar={baixarPrevia} onVoltar={voltar} onProsseguir={aceitarEContratar} />;
+    return <EtapaContrato contrato={contrato} aceite={aceite} pendente={pendente} onAceite={setAceite} onBaixar={baixarPrevia} onVoltar={voltar} onProsseguir={aceitarEContratar} contratacaoAberta={painel.contratacaoAberta} />;
   }
 
   return (
@@ -129,7 +131,10 @@ export function EtapaContrato(p: {
   onBaixar: () => void;
   onVoltar: () => void;
   onProsseguir: () => void;
+  /** false = contratação real fechada: o contrato continua legível, mas não se prossegue ao pagamento. */
+  contratacaoAberta?: boolean;
 }) {
+  const aberta = p.contratacaoAberta !== false;
   const { contrato } = p;
   return (
     <Card className="flex flex-col gap-4" data-testid="etapa-contrato">
@@ -158,7 +163,12 @@ export function EtapaContrato(p: {
         <input type="checkbox" checked={p.aceite} onChange={(e) => p.onAceite(e.target.checked)} className="mt-0.5 w-5 h-5 shrink-0" data-testid="aceite-contrato" />
         <span>{contrato.checkboxTexto}</span>
       </label>
-      <Button disabled={!podeProsseguir(p.aceite, p.pendente)} carregando={p.pendente} onClick={p.onProsseguir} data-testid="botao-prosseguir">
+      {!aberta && (
+        <Alert variante="info" titulo="Contratação ainda não aberta" data-testid="contratacao-fechada">
+          {MENSAGEM_CONTRATACAO_FECHADA}
+        </Alert>
+      )}
+      <Button disabled={!aberta || !podeProsseguir(p.aceite, p.pendente)} carregando={p.pendente} onClick={p.onProsseguir} data-testid="botao-prosseguir">
         Aceitar o contrato e ir para o pagamento seguro (Asaas)
       </Button>
       <p className="text-xs text-slate-500">Seu aceite é registrado, com a versão e uma cópia exata deste texto, antes de qualquer cobrança. Você será levado ao ambiente de pagamento do Asaas, onde digita os dados do cartão: nós não vemos nem guardamos o número do cartão.</p>

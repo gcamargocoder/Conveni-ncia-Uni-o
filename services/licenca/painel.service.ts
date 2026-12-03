@@ -1,5 +1,5 @@
 import { prisma } from "../prisma/client";
-import { licenciamentoAtivo, configAsaas } from "@/lib/licenca/config";
+import { licenciamentoAtivo, configAsaas, contratacaoRealFechada } from "@/lib/licenca/config";
 import { checkoutEmAndamento } from "./checkout.service";
 import { existePendenciaAberta } from "./pendencia.service";
 import { reprocessarEventosComErro } from "./webhook.service";
@@ -49,6 +49,8 @@ export interface PainelAssinatura {
   licenciamentoAtivo: boolean;
   asaasConfigurado: boolean;
   ambienteAsaas: string;
+  /** false = contratação real fechada (produção sem CONTRATACAO_REAL_ATIVA): o cliente lê planos e contrato, mas não contrata. */
+  contratacaoAberta: boolean;
   organizacao: { id: string; nome: string; temDocumento: boolean } | null;
   planos: PlanoPainel[];
   assinatura: null | {
@@ -131,6 +133,7 @@ export async function obterPainel(): Promise<PainelAssinatura> {
     licenciamentoAtivo: licenciamentoAtivo(),
     asaasConfigurado: configAsaas().configurado,
     ambienteAsaas: configAsaas().ambiente,
+    contratacaoAberta: !contratacaoRealFechada(),
     organizacao: org ? { id: org.id, nome: org.nome, temDocumento: Boolean(org.documento) } : null,
     planos,
     assinatura: null,

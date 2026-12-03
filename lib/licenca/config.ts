@@ -1,6 +1,7 @@
 /**
  * Configuração do licenciamento (variáveis de ambiente). Nada aqui tem valor padrão perigoso:
  *  - LICENCIAMENTO_ATIVO   "true" liga o BLOQUEIO. Desligado (padrão) o módulo só mostra a tela Assinatura e NUNCA bloqueia.
+ *  - CONTRATACAO_REAL_ATIVA  "true" ABRE novos checkouts em PRODUÇÃO (cobrança real). Ausente/qualquer outro valor = FECHADO. Só o proprietário liga.
  *  - ASAAS_AMBIENTE        "sandbox" (padrão) | "production". Produção só com valor explícito.
  *  - ASAAS_API_KEY         chave da API (segredo; só no servidor).
  *  - ASAAS_WEBHOOK_TOKEN   token que o Asaas envia no cabeçalho asaas-access-token (segredo; 32–255 caracteres).
@@ -16,6 +17,20 @@ export const URL_BASE_ASAAS: Record<AmbienteAsaas, string> = {
 };
 
 export const licenciamentoAtivo = (env: NodeJS.ProcessEnv = process.env): boolean => env.LICENCIAMENTO_ATIVO === "true";
+
+/** Portão independente de LICENCIAMENTO_ATIVO: só o valor exato "true" abre novos checkouts reais (produção). */
+export const contratacaoRealAtiva = (env: NodeJS.ProcessEnv = process.env): boolean => env.CONTRATACAO_REAL_ATIVA === "true";
+
+/**
+ * Contratação real fechada? Só vale para o Asaas de PRODUÇÃO: no Sandbox (e em testes com API simulada) o checkout segue possível.
+ * Fecha por padrão: com a chave de produção ativa e a variável ausente/falsa, nenhum checkout novo é criado.
+ */
+export function contratacaoRealFechada(env: NodeJS.ProcessEnv = process.env): boolean {
+  // Decide pelo AMBIENTE declarado, não por a chave ser aceita: mais estrito (fecha mesmo se a chave for recusada por outro motivo).
+  return env.ASAAS_AMBIENTE === "production" && !contratacaoRealAtiva(env);
+}
+
+export const MENSAGEM_CONTRATACAO_FECHADA = "A contratação online ainda não está aberta. Você pode ler os planos e o contrato; avisaremos quando a contratação for liberada.";
 
 export interface ConfigAsaas {
   configurado: boolean;

@@ -127,6 +127,16 @@ describe("caixa de aceite obrigatória: sem marcar, não prossegue", () => {
     expect(desabilitado(tag(etapa({ aceite: true, pendente: true })))).toBe(true);
   });
 
+  it("contratação real fechada: contrato segue legível e a caixa existe, mas o botão de prosseguir fica desabilitado, com mensagem", () => {
+    const h = etapa({ aceite: true, contratacaoAberta: false });
+    expect(h).toContain("contratacao-fechada");
+    expect(h).toContain("contratação online ainda não está aberta");
+    expect(h).toContain("data-testid=\"aceite-contrato\"");
+    const tag = h.match(/<button[^>]*data-testid="botao-prosseguir"[^>]*>/)![0];
+    expect(/ disabled(=""| |>)/.test(tag)).toBe(true);
+    expect(etapa({ aceite: true })).not.toContain("contratacao-fechada");
+  });
+
   it("podeProsseguir só aceita o booleano true (nenhum valor 'parecido' libera)", () => {
     expect(podeProsseguir(false, false)).toBe(false);
     expect(podeProsseguir(true, false)).toBe(true);
@@ -226,6 +236,7 @@ describe("tela Assinatura: contratos aceitos ficam disponíveis, inclusive com a
     ({
       licenciamentoAtivo: true,
       asaasConfigurado: true,
+      contratacaoAberta: true,
       ambienteAsaas: "sandbox",
       organizacao: { id: "o", nome: "Loja", temDocumento: true },
       planos: [],

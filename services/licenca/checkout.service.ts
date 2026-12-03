@@ -2,7 +2,7 @@ import { Prisma } from "@prisma/client";
 import type { LicencaCheckout } from "@prisma/client";
 import { prisma } from "../prisma/client";
 import { hojeLocal } from "@/lib/utils/fuso";
-import { configAsaas } from "@/lib/licenca/config";
+import { configAsaas, contratacaoRealFechada, MENSAGEM_CONTRATACAO_FECHADA } from "@/lib/licenca/config";
 import { dadosDoCheckout, MINUTOS_EXPIRACAO_CHECKOUT } from "@/lib/licenca/checkout";
 import { rotuloDoPlano } from "@/lib/licenca/contrato";
 import { AsaasErro, criarAsaasApi, linkDoCheckoutValido, type AsaasApi } from "./asaas.client";
@@ -146,6 +146,8 @@ function emTransacao<T>(c: Cliente, f: (t: Prisma.TransactionClient) => Promise<
 }
 
 export async function iniciarCheckout(e: EntradaCheckout, profundidade = 0): Promise<ResultadoCheckout> {
+  // PORTÃO DA CONTRATAÇÃO REAL: antes de qualquer leitura, gravação ou chamada ao Asaas. API injetada (testes/simulador) não passa por ele.
+  if (!e.api && contratacaoRealFechada()) throw new LicencaErro(MENSAGEM_CONTRATACAO_FECHADA, "CONTRATACAO_FECHADA");
   const agora = e.agora ?? new Date();
   const hoje = hojeLocal(agora);
   const { plano, valor } = await planoContratavel(e.planoCodigo);

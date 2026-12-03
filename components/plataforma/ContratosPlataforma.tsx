@@ -12,6 +12,7 @@ import { useToast } from "@/components/ui/ToastProvider";
 import { LeituraContrato } from "@/components/contrato/LeituraContrato";
 import { baixarArquivoBase64 } from "@/components/contrato/baixar";
 import { dataBr, reais } from "@/components/assinatura/formatacao";
+import { ehDataIso } from "@/lib/licenca/cronograma";
 import {
   abrirContratoAceitoPlataformaAction,
   baixarContratoAceitoPlataformaAction,
@@ -142,23 +143,53 @@ export function ContratosPlataforma({ assinaturas }: { assinaturas: { assinatura
   );
 }
 
-function Demonstrativos({ assinaturas }: { assinaturas: { assinaturaId: string; organizacao: string; plano: string }[] }) {
+/** Validação só de conveniência da tela (o servidor revalida): devolve a mensagem de erro, ou null se pode calcular. */
+export function validarDemonstrativo(assinaturaId: string, data: string): string | null {
+  if (!assinaturaId) return "Escolha a assinatura.";
+  if (!data.trim()) return "Informe a data efetiva.";
+  if (!ehDataIso(data.trim())) return "Data inválida: use o formato AAAA-MM-DD (por exemplo, 2027-03-04).";
+  return null;
+}
+
+export const MENSAGEM_SEM_ASSINATURAS = "Nenhuma assinatura disponível para demonstrativo.";
+
+interface Calculado {
+  titulo: string;
+  memoria: string[];
+  assinatura: string;
+  dataEfetiva: string;
+}
+
+export function Demonstrativos({ assinaturas }: { assinaturas: { assinaturaId: string; organizacao: string; plano: string }[] }) {
   const { mostrar } = useToast();
   const [pendente, iniciar] = useTransition();
   const [assinaturaId, setAssinaturaId] = useState("");
   const [data, setData] = useState("");
-  const [memoria, setMemoria] = useState<string[] | null>(null);
-  const [titulo, setTitulo] = useState("");
+  const [erroData, setErroData] = useState<string | null>(null);
+  const [resultado, setResultado] = useState<Calculado | null>(null);
+  const semAssinaturas = assinaturas.length === 0;
 
   function calcular(tipo: "multa" | "descontinuacao") {
+    const invalido = validarDemonstrativo(assinaturaId, data);
+    setErroData(invalido);
+    if (invalido) return;
+    const dataEfetiva = data.trim();
+    const escolhida = assinaturas.find((a) => a.assinaturaId === assinaturaId);
     iniciar(async () => {
       const r =
         tipo === "multa"
-          ? await calcularMultaRescisaoPlataformaAction({ assinaturaId, dataEfetiva: data })
-          : await calcularDescontinuacaoPlataformaAction({ assinaturaId, dataEncerramento: data });
-      if (!r.sucesso || !r.demonstrativo) return mostrar("danger", r.erro ?? "Não foi possível calcular.");
-      setTitulo(tipo === "multa" ? "Demonstrativo da multa de rescisão antecipada (20%)" : "Efeitos da descontinuação do sistema (Cláusula 14)");
-      setMemoria(r.demonstrativo.memoria);
+          ? await calcularMultaRescisaoPlataformaAction({ assinaturaId, dataEfetiva })
+          : await calcularDescontinuacaoPlataformaAction({ assinaturaId, dataEncerramento: dataEfetiva });
+      if (!r.sucesso || !r.demonstrativo) {
+        setResultado(null);
+        return mostrar("danger", r.erro ?? "Não foi possível calcular.");
+      }
+      setResultado({
+        titulo: tipo === "multa" ? "Demonstrativo da multa de rescisão antecipada (20%)" : "Efeitos da descontinuação do sistema (Cláusula 14)",
+        memoria: r.demonstrativo.memoria,
+        assinatura: escolhida ? `${escolhida.organizacao} — ${escolhida.plano}` : assinaturaId,
+        dataEfetiva,
+      });
     });
   }
 
@@ -166,30 +197,58 @@ function Demonstrativos({ assinaturas }: { assinaturas: { assinaturaId: string; 
     <Card className="flex flex-col gap-3" data-testid="demonstrativos">
       <h2 className="text-sm font-semibold text-slate-700">Demonstrativos de contrato</h2>
       <p className="text-xs text-slate-500">Só calcula e informa: nenhuma cobrança, estorno ou chamada ao Asaas é feita. Cada cálculo fica registrado no histórico da assinatura.</p>
+      {semAssinaturas && (
+        <Alert variante="info" data-testid="demonstrativos-vazio">
+          {MENSAGEM_SEM_ASSINATURAS} Os demonstrativos ficam disponíveis assim que houver uma assinatura com contrato aceito.
+        </Alert>
+      )}
       <div className="grid gap-3 sm:grid-cols-3">
-        <Select rotulo="Assinatura" value={assinaturaId} onChange={(e) => setAssinaturaId(e.target.value)}>
-          <option value="">Escolha…</option>
+        <Select
+          rotulo="Assinatura"
+          value={assinaturaId}
+          disabled={semAssinaturas}
+          onChange={(e) => {
+            setAssinaturaId(e.target.value);
+            setResultado(null);
+          }}
+        >
+          <option value="">{semAssinaturas ? "Sem assinaturas" : "Escolha…"}</option>
           {assinaturas.map((a) => (
             <option key={a.assinaturaId} value={a.assinaturaId}>
               {a.organizacao} — {a.plano}
             </option>
           ))}
         </Select>
-        <Input rotulo="Data efetiva (AAAA-MM-DD)" value={data} onChange={(e) => setData(e.target.value)} placeholder="2027-03-04" />
+        <Input
+          rotulo="Data efetiva (AAAA-MM-DD)"
+          type="date"
+          value={data}
+          disabled={semAssinaturas}
+          erro={erroData ?? undefined}
+          onChange={(e) => {
+            setData(e.target.value);
+            setErroData(null);
+            setResultado(null);
+          }}
+          placeholder="2027-03-04"
+        />
         <div className="flex items-end gap-2 flex-wrap">
-          <Button tamanho="sm" variante="secondary" disabled={pendente || !assinaturaId || !data} onClick={() => calcular("multa")}>
+          <Button tamanho="sm" variante="secondary" disabled={pendente || semAssinaturas || !assinaturaId || !data} onClick={() => calcular("multa")}>
             Multa de rescisão
           </Button>
-          <Button tamanho="sm" variante="secondary" disabled={pendente || !assinaturaId || !data} onClick={() => calcular("descontinuacao")}>
+          <Button tamanho="sm" variante="secondary" disabled={pendente || semAssinaturas || !assinaturaId || !data} onClick={() => calcular("descontinuacao")}>
             Descontinuação
           </Button>
         </div>
       </div>
-      {memoria && (
+      {resultado && (
         <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm" data-testid="memoria-calculo">
-          <p className="font-semibold text-slate-800">{titulo}</p>
+          <p className="font-semibold text-slate-800">{resultado.titulo}</p>
+          <p className="mt-1 text-xs text-slate-500" data-testid="dados-calculo">
+            Assinatura: {resultado.assinatura} · Data efetiva: {dataBr(resultado.dataEfetiva)} · Cálculo registrado no histórico da assinatura.
+          </p>
           <ol className="mt-2 list-decimal pl-5 flex flex-col gap-1 text-slate-700">
-            {memoria.map((m, i) => (
+            {resultado.memoria.map((m, i) => (
               <li key={i}>{m}</li>
             ))}
           </ol>

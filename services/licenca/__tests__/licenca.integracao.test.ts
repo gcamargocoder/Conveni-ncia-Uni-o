@@ -1605,6 +1605,52 @@ describe("tolerância de 7 dias, falha de cartão e cortesia administrativa", ()
       expect(await concederCortesiaAction({ ...entrada, justificativa: "x" })).toMatchObject({ sucesso: false });
     });
 
+    it("fronteiras ACEITAS: justificativa de exatamente 10 caracteres, 1 dia e 365 dias; 9 caracteres é recusado", async () => {
+      const c = await contratar("MENSAL", VENC);
+      const dono = await donoId();
+      hoje("2026-03-10");
+      await expect(concederCortesia({ assinaturaId: c.assinaturaId, dias: 1, justificativa: "123456789", adminId: dono })).rejects.toMatchObject({ codigo: "JUSTIFICATIVA_OBRIGATORIA" });
+      const um = await concederCortesia({ assinaturaId: c.assinaturaId, dias: 1, justificativa: "1234567890", adminId: dono });
+      expect(um).toMatchObject({ limiteAnterior: "2026-03-11", limiteResultante: "2026-03-12" });
+      const max = await concederCortesia({ assinaturaId: c.assinaturaId, dias: 365, justificativa: "prazo máximo permitido por concessão", adminId: dono });
+      expect(max).toMatchObject({ limiteAnterior: "2026-03-12", limiteResultante: "2027-03-12" });
+      expect(await cortesias(c.assinaturaId)).toHaveLength(2);
+    });
+
+    it("CENÁRIO B (primeiro acesso): antes do 1º vencimento o acesso já é liberado sem cortesia; vencida e não paga, a cortesia libera por dias SEM registrar pagamento nem mexer em valor", async () => {
+      const c = await contratar("MENSAL", VENC);
+      const dono = await donoId();
+      expect((await dia(c.assinaturaId, "2026-03-03")).resultado).toMatchObject({ estado: "AGUARDANDO_PAGAMENTO", acesso: "LIBERADO" });
+      hoje("2026-03-03");
+      await expect(concederCortesia({ assinaturaId: c.assinaturaId, dias: 5, justificativa: "ainda nem venceu a primeira", adminId: dono })).rejects.toMatchObject({ codigo: "PARCELA_NAO_VENCIDA" });
+
+      const antes = await cobranca1(c.contratoId);
+      expect((await dia(c.assinaturaId, "2026-03-12")).resultado).toMatchObject({ estado: "SUSPENSA", acesso: "SOMENTE_ASSINATURA" });
+      expect(await prisma.cobranca.count({ where: { assinatura_id: c.assinaturaId, status: "CONFIRMADA" } })).toBe(0);
+      await concederCortesia({ assinaturaId: c.assinaturaId, dias: 5, justificativa: "primeira contratação, cartão em troca", adminId: dono });
+      expect((await dia(c.assinaturaId, "2026-03-12")).resultado).toMatchObject({ acesso: "LIBERADO", cortesiaAte: "2026-03-17" });
+      expect((await dia(c.assinaturaId, "2026-03-18")).resultado).toMatchObject({ estado: "SUSPENSA", acesso: "SOMENTE_ASSINATURA" });
+
+      const depois = await cobranca1(c.contratoId);
+      expect(depois.status).toBe("PENDENTE"); // a dívida continua; nada virou "pago"
+      expect(depois.valor_centavos).toBe(antes.valor_centavos);
+      expect(dia_(depois.vencimento)).toBe(dia_(antes.vencimento));
+      expect(await prisma.cobranca.count({ where: { assinatura_id: c.assinaturaId, status: "CONFIRMADA" } })).toBe(0);
+    });
+
+    it("duas concessões ao mesmo tempo não se perdem nem se sobrepõem: ficam as duas, em sequência, e o limite acumula", async () => {
+      const c = await contratar("MENSAL", VENC);
+      const dono = await donoId();
+      hoje("2026-03-10");
+      const [a, b] = await Promise.all([
+        concederCortesia({ assinaturaId: c.assinaturaId, dias: 5, justificativa: "primeira concessão simultânea", adminId: dono }),
+        concederCortesia({ assinaturaId: c.assinaturaId, dias: 5, justificativa: "segunda concessão simultânea", adminId: dono }),
+      ]);
+      expect([a.limiteResultante, b.limiteResultante].sort()).toEqual(["2026-03-16", "2026-03-21"]);
+      expect(await cortesias(c.assinaturaId)).toHaveLength(2);
+      expect(await prisma.licencaHistorico.count({ where: { acao: "CORTESIA_CONCEDIDA", assinatura_id: c.assinaturaId } })).toBe(2);
+    });
+
     it("não altera o prazo mínimo de 12 meses do Plano B nem libera o cancelamento", async () => {
       const c = await contratar("MENSAL", VENC);
       hoje("2026-03-10");

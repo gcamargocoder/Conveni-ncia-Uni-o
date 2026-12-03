@@ -46,6 +46,7 @@ function painel(extra: Partial<NonNullable<Painel["assinatura"]>> | null, cobran
     licenciamentoAtivo: true,
     asaasConfigurado: true,
     ambienteAsaas: "sandbox",
+    contratacaoAberta: true,
     organizacao: { id: "o1", nome: "Conveniência União", temDocumento: true },
     planos,
     assinatura:
@@ -256,6 +257,36 @@ describe("tela Assinatura — o que o cliente vê", () => {
   });
   it("modo de implantação (licenciamento desligado): avisa que nada é bloqueado", () => {
     expect(render({ ...painel({}), licenciamentoAtivo: false })).toContain("nenhum acesso é bloqueado");
+  });
+  it("antes de contratar o cliente é avisado se o pagamento é REAL (produção), de TESTE (Sandbox) ou indisponível — o licenciamento desligado não vira \"simulação\"", () => {
+    const real = render({ ...painel(null), licenciamentoAtivo: false, asaasConfigurado: true, ambienteAsaas: "production" });
+    expect(real).toContain("nenhum acesso é bloqueado");
+    expect(real).toContain("não significa que você já esteja contratado");
+    expect(real).toContain("Contratação com pagamento real");
+    expect(real).toContain("você contrata de fato");
+    expect(real).not.toContain("Ambiente de testes");
+    const teste = render({ ...painel(null), licenciamentoAtivo: false, asaasConfigurado: true, ambienteAsaas: "sandbox" });
+    expect(teste).toContain("Ambiente de testes");
+    expect(teste).toContain("nenhum pagamento é real");
+    expect(teste).not.toContain("Contratação com pagamento real");
+    const indisponivel = render({ ...painel(null), licenciamentoAtivo: false, asaasConfigurado: false, ambienteAsaas: "sandbox" });
+    expect(indisponivel).toContain("Pagamento ainda não disponível");
+    expect(indisponivel).not.toContain("Contratação com pagamento real");
+  });
+  it("contratação real FECHADA: aviso claro no lugar do aviso de pagamento real; leitura do contrato segue liberada", () => {
+    const fechada = render({ ...painel(null), asaasConfigurado: true, ambienteAsaas: "production", contratacaoAberta: false });
+    expect(fechada).toContain("Contratação ainda não aberta");
+    expect(fechada).toContain("contratação online ainda não está aberta");
+    expect(fechada).not.toContain("Contratação com pagamento real");
+    expect(fechada).toContain("Escolha seu plano");
+    const aberta = render({ ...painel(null), asaasConfigurado: true, ambienteAsaas: "production", contratacaoAberta: true });
+    expect(aberta).toContain("Contratação com pagamento real");
+    expect(aberta).not.toContain("Contratação ainda não aberta");
+  });
+  it("quem já tem assinatura (ou checkout em andamento) não vê o aviso de pagamento real da escolha de plano", () => {
+    expect(render({ ...painel({}), asaasConfigurado: true, ambienteAsaas: "production" })).not.toContain("Contratação com pagamento real");
+    const emAndamento = render({ ...painel(null), asaasConfigurado: true, ambienteAsaas: "production", checkout: { status: "ABERTO" as const, planoCodigo: "MENSAL", link: "https://pagamento.exemplo/x", expiraEm: "2099-01-01T00:00:00.000Z" } });
+    expect(emAndamento).not.toContain("Contratação com pagamento real");
   });
   it("cobrança com integração pendente: diz que nada foi cobrado e oferece nova tentativa ao administrador", () => {
     const html = render(painel({ integracaoPendente: true }));
