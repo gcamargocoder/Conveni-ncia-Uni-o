@@ -32,10 +32,10 @@ Ordem segura para ligar: (1) revisar/aprovar as pendências comerciais abaixo; (
   não é aceite nem contratação. O aceite e o Checkout continuam exigindo todos os dados.
 - **Painel SYSGC**: card "Adesão dos clientes" com as 11 etapas, prazos original/efetivo, plano, pagamento, cortesias e histórico.
 
-## Pendências que dependem de decisão comercial (regra mais conservadora adotada)
-1. Início do prazo contado em **horas corridas (5×24 h)** a partir da apresentação, não "até o fim do 5º dia civil". Mudar é trivial se preferirem.
+## Decisões aprovadas e pendências (e-mail e itens externos)
+1. **Decidido**: prazo de 120 horas corridas (5×24 h) desde a primeira apresentação; o modal informa data/hora exata e que são 120 horas.
 2. Cortesia de adesão em cliente cuja exigência ainda não começou **adia o início** (os 5 dias só correm depois dela).
-3. Depois de **contratado**, um cancelamento/estorno posterior **não** reabre a exigência de adesão (vale a política de assinatura).
+3. **Decidido/testado**: depois de contratado, cancelamento ou estorno posterior NÃO reabre a adesão nem a suspende; vale o licenciamento existente (teste de integração).
 4. Aviso por e-mail ao cliente sobre o prazo não existe (só modal/faixa); depende da configuração de e-mail (Resend) ainda pendente.
 5. Tolerância de inadimplência, revisão jurídica e ativação comercial continuam como antes.
 

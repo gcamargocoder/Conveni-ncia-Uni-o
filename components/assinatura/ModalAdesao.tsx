@@ -20,7 +20,7 @@ export function ConteudoAdesao({ adesao }: { adesao: AdesaoGuarda }) {
       <p data-testid="prazo-adesao">
         {adesao.prazoAte ? (
           <>
-            Prazo para contratar: <strong>{dias <= 1 ? "termina hoje ou amanhã" : `${dias} dias restantes`}</strong> (até {fmt(adesao.prazoAte)}).
+            Prazo para contratar: <strong>{dias <= 1 ? "termina hoje ou amanhã" : `${dias} dias restantes`}</strong> (até {fmt(adesao.prazoAte)}; o prazo é de 5 dias corridos, ou 120 horas, contados do primeiro aviso).
             {adesao.prorrogado && adesao.prazoOriginalAte && <> Prazo original: {fmt(adesao.prazoOriginalAte)} (prorrogado pela administração).</>}
           </>
         ) : null}

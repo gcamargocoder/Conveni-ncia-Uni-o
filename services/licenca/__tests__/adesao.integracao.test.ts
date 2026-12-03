@@ -691,6 +691,20 @@ describe("adesão obrigatória: pagamento confirmado, webhook e transição para
     expect(await prisma.assinatura.count()).toBe(0);
   });
 
+  it("estorno ou cancelamento depois de contratar não reabre a adesão nem a suspende; o licenciamento existente decide", async () => {
+    await avaliarAdesaoParaAcesso(ids.org);
+    const c = await contratar("MENSAL", "2026-03-02");
+    await pagar(c.subId, 1, "2026-03-02", VALOR_MENSAL / 100);
+    await avaliarAdesaoParaAcesso(ids.org);
+    await prisma.cobranca.updateMany({ data: { status: "ESTORNADA" } });
+    await prisma.contrato.updateMany({ data: { status: "CANCELADO" } });
+    emDias(30);
+    const s = await consultarAdesao(ids.org);
+    expect(s.situacao).toBe("CONTRATADA");
+    expect(s.bloqueado).toBe(false);
+    expect(await prisma.licencaAdesao.count({ where: { organizacao_id: ids.org, concluida_em: null } })).toBe(0);
+  });
+
   it("isolamento: prazo, cortesia e pagamento de uma organização não afetam outra", async () => {
     const outra = (await prisma.organizacao.create({ data: { nome: "Outra Loja" } })).id;
     await avaliarAdesaoParaAcesso(ids.org);
