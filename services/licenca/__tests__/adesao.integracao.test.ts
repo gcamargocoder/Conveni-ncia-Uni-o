@@ -759,6 +759,21 @@ describe("pré-cadastro", () => {
     expect(r.preCadastro?.completo).toBe(true);
   });
 
+  it("os dados do pré-cadastro (CPF/CNPJ, e-mail, telefone, endereço) só chegam ao administrador da loja; o operador não os recebe", async () => {
+    await salvarPreCadastro({ organizacaoId: ids.org, entrada: completo, usuarioId: null });
+    await entrarComo("op@loja.com");
+    const op = await obterPainelAssinaturaAction();
+    expect(op.sucesso).toBe(true);
+    expect(op.painel?.preCadastro ?? null).toBeNull();
+    expect(JSON.stringify(op)).not.toContain(DOC);
+    expect(JSON.stringify(op)).not.toContain("loja@exemplo.com");
+    expect(JSON.stringify(op)).not.toContain("Rua das Flores");
+    await logoutAction();
+    await entrarComo("admin@loja.com");
+    const adm = await obterPainelAssinaturaAction();
+    expect(adm.painel?.preCadastro?.dados.documento).toBe(DOC);
+  });
+
   it("pré-cadastro incompleto não passa para a contratação: o aceite exige todos os dados e o Checkout nunca é chamado", async () => {
     await salvarPreCadastro({ organizacaoId: ids.org, entrada: { nome: "Loja Teste", documento: DOC }, usuarioId: null });
     const dados = { planoCodigo: "MENSAL" as const, nome: "Loja Teste", documento: DOC, email: "loja@exemplo.com", telefone: "", cep: "", logradouro: "", numero: "", bairro: "", cidade: "", uf: "" };

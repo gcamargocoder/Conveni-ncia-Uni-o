@@ -38,6 +38,8 @@ export async function obterPainelAssinaturaAction(): Promise<{ sucesso: boolean;
     const ehAdmin = acesso.sessao.usuario.papel === "admin";
     const painel = await obterPainel();
     if (!ehAdmin) painel.notificacoes = painel.notificacoes.filter((n) => !TIPOS_FINANCEIROS_PRIVADOS.has(n.tipo));
+    // Pré-cadastro traz CPF/CNPJ, e-mail, telefone e endereço do contratante: só o administrador da loja os recebe (o operador nem os vê).
+    if (!ehAdmin) painel.preCadastro = null;
     return { sucesso: true, painel, ehAdmin };
   } catch (e) {
     return { sucesso: false, erro: erroSeguro(e, "painel") };
