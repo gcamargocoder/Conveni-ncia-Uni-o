@@ -102,8 +102,9 @@ export async function verificarAcesso(nivel: "usuario" | "admin" = "usuario", op
   }
   if (!sessao) return { ok: false, erro: MENSAGEM_NAO_AUTENTICADO };
   if (nivel === "admin" && sessao.usuario.papel !== "admin") return { ok: false, erro: MENSAGEM_NAO_AUTORIZADO };
-  if (opcoes.licenca !== "isento" && (await estadoDaLicenca()).bloqueado) {
-    return { ok: false, erro: MENSAGEM_LICENCA_SUSPENSA, codigo: "LICENCA_SUSPENSA" };
+  if (opcoes.licenca !== "isento") {
+    const licenca = await estadoDaLicenca();
+    if (licenca.bloqueado) return { ok: false, erro: licenca.mensagemAcao ?? MENSAGEM_LICENCA_SUSPENSA, codigo: "LICENCA_SUSPENSA" };
   }
   return { ok: true, sessao };
 }

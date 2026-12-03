@@ -78,6 +78,7 @@ export function PainelAssinatura({ painel, ehAdmin, retornoCheckout = null }: Pr
           O controle de licenciamento ainda não está ativado neste ambiente: nenhum acesso é bloqueado. Isso não significa que você já esteja contratado nem que algum pagamento tenha sido feito: só existe assinatura depois que a contratação é concluída e o pagamento confirmado.
         </Alert>
       )}
+      {!painel.assinatura && painel.adesao && <StatusAdesao adesao={painel.adesao} preCadastro={painel.preCadastro ?? null} />}
       {!painel.assinatura && !painel.checkout && <AvisoModoPagamento asaasConfigurado={painel.asaasConfigurado} ambiente={painel.ambienteAsaas} contratacaoAberta={painel.contratacaoAberta} />}
       {!ehAdmin && <Alert variante="info">Somente administradores da loja podem contratar, renovar ou cancelar. Você pode acompanhar a situação e pagar as cobranças.</Alert>}
 
@@ -405,6 +406,31 @@ function Progresso({ pagas, total }: { pagas: number; total: number }) {
     <div className="mt-2 h-1.5 rounded-full bg-slate-100" role="progressbar" aria-valuemin={0} aria-valuemax={total} aria-valuenow={pagas} aria-label="Mensalidades pagas">
       <div className="h-full rounded-full bg-brand-600" style={{ width: `${Math.min((pagas / total) * 100, 100)}%` }} />
     </div>
+  );
+}
+
+const ROTULO_CAMPO: Record<string, string> = { nome: "nome", documento: "CPF/CNPJ", email: "e-mail", telefone: "telefone", cep: "CEP", logradouro: "rua", numero: "número", bairro: "bairro", cidade: "cidade", uf: "estado" };
+
+/** Situação da adesão obrigatória na tela Assinatura: prazo, pré-cadastro e o que falta. Informativo: o servidor decide o bloqueio. */
+export function StatusAdesao({ adesao, preCadastro }: { adesao: NonNullable<Painel["adesao"]>; preCadastro: Painel["preCadastro"] | null }) {
+  const suspensa = adesao.situacao === "SUSPENSA_FALTA_CONTRATACAO";
+  const emConfirmacao = adesao.situacao === "PAGAMENTO_EM_CONFIRMACAO";
+  const cortesia = adesao.situacao === "CORTESIA_INICIAL";
+  const limite = adesao.prazoAte ? new Date(adesao.prazoAte).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short" }) : null;
+  return (
+    <Alert variante={suspensa ? "danger" : "warning"} titulo={suspensa ? "Acesso suspenso: contratação pendente" : cortesia ? "Prazo de contratação prorrogado pela administração" : emConfirmacao ? "Pagamento em confirmação" : "Contratação obrigatória"} data-testid="status-adesao">
+      {suspensa && <p>O prazo para contratar terminou. O PDV e as operações estão suspensos; seus dados estão preservados. Conclua o pré-cadastro e a contratação abaixo para voltar a operar.</p>}
+      {emConfirmacao && <p>Seu pagamento foi informado e está sendo confirmado. Nada é suspenso enquanto isso.</p>}
+      {!suspensa && !emConfirmacao && limite && (
+        <p>
+          Você pode usar o sistema normalmente até <strong>{limite}</strong> ({adesao.diasRestantes} {adesao.diasRestantes === 1 ? "dia" : "dias"} restantes
+          {adesao.prorrogado ? "; prazo prorrogado" : ""}). Depois disso o acesso operacional é suspenso se a contratação não estiver confirmada.
+        </p>
+      )}
+      <p className="mt-1" data-testid="status-precadastro">
+        {preCadastro?.completo ? "Pré-cadastro completo." : `Pré-cadastro pendente${preCadastro && preCadastro.faltando.length ? `: falta ${preCadastro.faltando.map((c) => ROTULO_CAMPO[c] ?? c).join(", ")}.` : "."}`}
+      </p>
+    </Alert>
   );
 }
 

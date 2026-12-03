@@ -5,6 +5,7 @@ import { prisma } from "@/services/prisma/client";
 import { organizacaoAtualOuCriar, organizacaoDaInstalacao } from "@/services/licenca/avaliacao.service";
 import { LicencaErro } from "@/services/licenca/erro";
 import { contratacaoRealFechada, MENSAGEM_CONTRATACAO_FECHADA } from "@/lib/licenca/config";
+import { salvarPreCadastro, type SituacaoPreCadastro } from "@/services/licenca/precadastro.service";
 import { consultarCep, type EnderecoDoCep } from "@/lib/licenca/cep";
 import {
   listarAceitesDaOrganizacao,
@@ -89,6 +90,23 @@ export async function consultarCepAction(cep: string): Promise<ResultadoContrato
   if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
   const r = await consultarCep(cep);
   return r.ok ? { sucesso: true, endereco: r.endereco } : { sucesso: false, erro: r.mensagem, motivo: r.motivo };
+}
+
+/**
+ * Salva (ou completa) o PRÉ-CADASTRO da organização: dados do contratante e de cobrança, aos poucos. Não é aceite, não é contratação e não
+ * cria nada no Asaas. Só administrador da loja; continua disponível com o acesso suspenso por falta de contratação (é por aqui que se regulariza).
+ */
+export async function salvarPreCadastroAction(entrada: Omit<EntradaContrato, "planoCodigo">): Promise<ResultadoContratoAction & { preCadastro?: SituacaoPreCadastro }> {
+  const acesso = await verificarAcesso("admin", { licenca: "isento" });
+  if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
+  try {
+    const org = await organizacaoAtualOuCriar();
+    const { nome, documento, email, telefone, cep, logradouro, numero, complemento, bairro, cidade, uf } = dadosDaEntrada({ planoCodigo: "", ...entrada });
+    const preCadastro = await salvarPreCadastro({ organizacaoId: org.id, entrada: { nome, documento, email, telefone, cep, logradouro, numero, complemento, bairro, cidade, uf }, usuarioId: acesso.sessao.usuario.id });
+    return { sucesso: true, preCadastro };
+  } catch (e) {
+    return { sucesso: false, erro: erroSeguro(e, "pré-cadastro") };
+  }
 }
 
 /** Contrato INTEGRAL para o cliente ler antes de aceitar (contratação). Ler/baixar não é aceitar e não grava nada. */

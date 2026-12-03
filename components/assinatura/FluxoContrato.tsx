@@ -11,7 +11,7 @@ import { baixarArquivoBase64 } from "@/components/contrato/baixar";
 import { Alert } from "@/components/ui/Alert";
 import { MENSAGEM_CONTRATACAO_FECHADA } from "@/lib/licenca/config";
 import { contratarPlanoAction } from "@/lib/licenca/actions";
-import { aceitarContratoAction, baixarPreviaContratoAction, prepararContratoAction } from "@/lib/licenca/contrato-actions";
+import { aceitarContratoAction, baixarPreviaContratoAction, prepararContratoAction, salvarPreCadastroAction } from "@/lib/licenca/contrato-actions";
 import type { PreviaContrato } from "@/services/licenca/aceite.service";
 import type { PainelAssinatura as Painel } from "@/services/licenca/painel.service";
 import { reais } from "./formatacao";
@@ -28,12 +28,20 @@ export function FluxoContrato({ painel, ehAdmin }: { painel: Painel; ehAdmin: bo
   const { mostrar } = useToast();
   const [pendente, iniciar] = useTransition();
   const [plano, setPlano] = useState<"ANUAL" | "MENSAL" | null>(null);
-  const [cobranca, setCobranca] = useState<ValoresCobranca>({ ...COBRANCA_VAZIA, nome: painel.organizacao?.nome ?? "" });
+  const [cobranca, setCobranca] = useState<ValoresCobranca>({ ...COBRANCA_VAZIA, nome: painel.organizacao?.nome ?? "", ...(painel.preCadastro?.dados ?? {}) });
   const [tentou, setTentou] = useState(false);
   const [contrato, setContrato] = useState<PreviaContrato | null>(null);
   const [aceite, setAceite] = useState(false);
 
   const dados = () => ({ planoCodigo: plano ?? "", ...cobranca, complemento: cobranca.complemento || undefined });
+
+  function salvarPreCadastro() {
+    iniciar(async () => {
+      const r = await salvarPreCadastroAction({ ...cobranca, complemento: cobranca.complemento || undefined });
+      if (!r.sucesso) return mostrar("danger", r.erro ?? "Não foi possível salvar o pré-cadastro.");
+      mostrar("success", r.preCadastro?.completo ? "Pré-cadastro completo e salvo. Você já pode ler o contrato." : "Pré-cadastro salvo. Você pode continuar depois.");
+    });
+  }
 
   function lerContrato() {
     if (!plano) return;
@@ -106,6 +114,9 @@ export function FluxoContrato({ painel, ehAdmin }: { painel: Painel; ehAdmin: bo
       {plano && ehAdmin && (
         <div className="flex flex-col gap-3">
           <DadosCobrancaForm valores={cobranca} onChange={setCobranca} desabilitado={pendente} mostrarErros={tentou} />
+          <Button variante="secondary" disabled={pendente} onClick={salvarPreCadastro} data-testid="botao-salvar-precadastro">
+            Salvar pré-cadastro e continuar depois
+          </Button>
           <Button disabled={pendente} carregando={pendente} onClick={lerContrato} data-testid="botao-ler-contrato">
             Ler o contrato
           </Button>

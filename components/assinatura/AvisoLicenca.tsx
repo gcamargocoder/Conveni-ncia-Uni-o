@@ -21,7 +21,7 @@ export function AvisoLicenca({ licenca }: { licenca: EstadoGuarda }) {
       <Icone className="w-4 h-4 shrink-0" aria-hidden="true" />
       <span className="min-w-0 flex-1">{licenca.mensagem}</span>
       <Link href="/assinatura" className="font-semibold underline shrink-0">
-        {critico ? "Regularizar agora" : "Ver assinatura"}
+        {critico ? (licenca.estado === "SUSPENSA_FALTA_CONTRATACAO" ? "Contratar agora" : "Regularizar agora") : licenca.estado === "ADESAO_EM_PRAZO" ? "Contratar" : "Ver assinatura"}
       </Link>
     </div>
   );
