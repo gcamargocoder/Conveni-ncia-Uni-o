@@ -19,6 +19,7 @@ import {
 } from "@/lib/plataforma/assinaturas-actions";
 import { dataBr, reais, ROTULO_ESTADO } from "@/components/assinatura/formatacao";
 import { ContratosPlataforma } from "./ContratosPlataforma";
+import { AdesaoPlataforma } from "./AdesaoPlataforma";
 import { FinanceiroPlataforma } from "./FinanceiroPlataforma";
 import { PendenciasPlataforma } from "./PendenciasPlataforma";
 
@@ -243,6 +244,7 @@ export function PlataformaAdmin() {
 
       {dados?.planos && <Planos planos={dados.planos} onSalvo={carregar} />}
 
+      {dados && <AdesaoPlataforma />}
       {dados && <PendenciasPlataforma />}
       {dados?.assinaturas && <ContratosPlataforma assinaturas={dados.assinaturas.map((x) => ({ assinaturaId: x.assinaturaId, organizacao: x.organizacao, plano: x.plano }))} />}
       {dados?.assinaturas && <FinanceiroPlataforma assinaturas={dados.assinaturas.map((x) => ({ assinaturaId: x.assinaturaId, organizacao: x.organizacao, plano: x.plano }))} />}

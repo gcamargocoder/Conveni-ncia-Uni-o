@@ -314,6 +314,7 @@ ações (só administrador da plataforma, responsável = sessão): `lib/platafor
 |---|---|---|
 | `LICENCIAMENTO_ATIVO` | `true` liga o **bloqueio**. Ausente = só mostra a tela, nunca bloqueia | homologação e produção (**só ligar após o checklist**) |
 | `CONTRATACAO_REAL_ATIVA` | ausente/qualquer valor ≠ `true` = FECHADO | portão de novos checkouts reais (produção); independente de `LICENCIAMENTO_ATIVO`; no Sandbox não se aplica |
+| `ADESAO_OBRIGATORIA_ATIVA` | ausente/≠ `true` = DESLIGADA | adesão obrigatória (5 dias, cortesia, suspensão); em produção exige `CONTRATACAO_REAL_ATIVA=true`; ver `ADESAO_OBRIGATORIA.md` |
 | `ASAAS_AMBIENTE` | `sandbox` (padrão) ou `production` | homologação: sandbox · produção: `production` |
 | `ASAAS_API_KEY` | chave da API (segredo) | sandbox: chave de sandbox · produção: chave de produção |
 | `ASAAS_WEBHOOK_TOKEN` | token do webhook, 32–255 caracteres (segredo; não pode ser a API key) | ambos |

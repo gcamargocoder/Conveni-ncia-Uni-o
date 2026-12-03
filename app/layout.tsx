@@ -15,6 +15,7 @@ import { GuardaSessao } from "@/components/auth/GuardaSessao";
 import { obterSessaoAtual } from "@/lib/auth/servidor";
 import { estadoDaLicenca } from "@/lib/licenca/guarda";
 import { AvisoLicenca } from "@/components/assinatura/AvisoLicenca";
+import { ModalAdesao } from "@/components/assinatura/ModalAdesao";
 import { SincronizaLicencaLocal } from "@/components/assinatura/SincronizaLicencaLocal";
 import { rotaPublica } from "@/lib/auth/constantes";
 import { rotaDaPlataforma } from "@/lib/plataforma/constantes";
@@ -120,6 +121,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
                 <GuardaSessao>
                   <AppShell>
                     {licenca && <AvisoLicenca licenca={licenca} />}
+                    {licenca?.adesao && <ModalAdesao adesao={licenca.adesao} />}
                     {children}
                   </AppShell>
                 </GuardaSessao>

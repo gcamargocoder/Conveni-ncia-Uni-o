@@ -1,5 +1,7 @@
 import { prisma } from "../prisma/client";
 import { licenciamentoAtivo, configAsaas, contratacaoRealFechada } from "@/lib/licenca/config";
+import { consultarAdesao } from "./adesao.service";
+import { preCadastroDaOrganizacao, type SituacaoPreCadastro } from "./precadastro.service";
 import { checkoutEmAndamento } from "./checkout.service";
 import { existePendenciaAberta } from "./pendencia.service";
 import { reprocessarEventosComErro } from "./webhook.service";
@@ -45,7 +47,19 @@ export interface NotificacaoPainel {
   email: string;
 }
 
+/** Adesão obrigatória vista pelo cliente na tela Assinatura (só quando a política está ligada e ele ainda não contratou). */
+export interface AdesaoPainel {
+  situacao: string;
+  prazoAte: string | null;
+  prazoOriginalAte: string | null;
+  prorrogado: boolean;
+  diasRestantes: number | null;
+}
+
 export interface PainelAssinatura {
+  /** Pré-cadastro da organização (preenche a tela e diz o que falta). Nunca é contratação. */
+  preCadastro?: SituacaoPreCadastro | null;
+  adesao?: AdesaoPainel | null;
   licenciamentoAtivo: boolean;
   asaasConfigurado: boolean;
   ambienteAsaas: string;
@@ -143,6 +157,11 @@ export async function obterPainel(): Promise<PainelAssinatura> {
     checkout: null,
   };
   if (!org) return base;
+  base.preCadastro = preCadastroDaOrganizacao(org);
+  const ad = await consultarAdesao(org.id).catch(() => null);
+  if (ad && ad.situacao !== "INATIVA" && ad.situacao !== "CONTRATADA") {
+    base.adesao = { situacao: ad.situacao, prazoAte: ad.prazoEfetivoAte?.toISOString() ?? null, prazoOriginalAte: ad.prazoOriginalAte?.toISOString() ?? null, prorrogado: ad.prorrogado, diasRestantes: ad.diasRestantes };
+  }
   base.contratosAceitos = await listarAceitesDaOrganizacao(org.id);
 
   // Contratação por Checkout em andamento: encerra abandonos e retoma eventos que falharam por indisponibilidade do Asaas.

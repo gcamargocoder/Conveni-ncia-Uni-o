@@ -526,8 +526,42 @@ model Organizacao {
   aceites      ContratoAceite[]
   multas       MultaCancelamento[]
   restituicoes Restituicao[]
+  adesao       LicencaAdesao?
+  adesaoCortesias LicencaAdesaoCortesia[]
 
   @@map("organizacoes")
+}
+
+/// Adesão obrigatória: prazo de 5 dias corridos para contratar. Uma linha por organização; início e prazo são imutáveis (trigger).
+model LicencaAdesao {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizacao_id     String    @unique @db.Uuid
+  exigida_em         DateTime  @db.Timestamptz(6)
+  prazo_original_ate DateTime  @db.Timestamptz(6)
+  concluida_em       DateTime? @db.Timestamptz(6)
+  created_at         DateTime  @default(now()) @db.Timestamptz(6)
+
+  organizacao Organizacao @relation(fields: [organizacao_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@map("licenca_adesoes")
+}
+
+/// Cortesia de ADESÃO INICIAL concedida pela plataforma (somente acréscimo; distinta de licenca_cortesias, que é de parcela vencida).
+model LicencaAdesaoCortesia {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizacao_id     String    @db.Uuid
+  dias               Int
+  justificativa      String
+  concedida_por      String    @db.Uuid
+  prazo_original_ate DateTime? @db.Timestamptz(6)
+  limite_anterior    DateTime? @db.Timestamptz(6)
+  limite_resultante  DateTime  @db.Timestamptz(6)
+  created_at         DateTime  @default(now()) @db.Timestamptz(6)
+
+  organizacao Organizacao @relation(fields: [organizacao_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([organizacao_id, created_at])
+  @@map("licenca_adesao_cortesias")
 }
 
 model Plano {

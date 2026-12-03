@@ -2,6 +2,8 @@
  * Configuração do licenciamento (variáveis de ambiente). Nada aqui tem valor padrão perigoso:
  *  - LICENCIAMENTO_ATIVO   "true" liga o BLOQUEIO. Desligado (padrão) o módulo só mostra a tela Assinatura e NUNCA bloqueia.
  *  - CONTRATACAO_REAL_ATIVA  "true" ABRE novos checkouts em PRODUÇÃO (cobrança real). Ausente/qualquer outro valor = FECHADO. Só o proprietário liga.
+ *  - ADESAO_OBRIGATORIA_ATIVA  "true" liga a adesão obrigatória (5 dias para contratar; suspensão depois). Ausente = desligada e NENHUM prazo é contado.
+ *    Exige a contratação real aberta (CONTRATACAO_REAL_ATIVA, ou Sandbox). Independente de LICENCIAMENTO_ATIVO.
  *  - ASAAS_AMBIENTE        "sandbox" (padrão) | "production". Produção só com valor explícito.
  *  - ASAAS_API_KEY         chave da API (segredo; só no servidor).
  *  - ASAAS_WEBHOOK_TOKEN   token que o Asaas envia no cabeçalho asaas-access-token (segredo; 32–255 caracteres).
@@ -29,6 +31,12 @@ export function contratacaoRealFechada(env: NodeJS.ProcessEnv = process.env): bo
   // Decide pelo AMBIENTE declarado, não por a chave ser aceita: mais estrito (fecha mesmo se a chave for recusada por outro motivo).
   return env.ASAAS_AMBIENTE === "production" && !contratacaoRealAtiva(env);
 }
+
+/**
+ * Política de ADESÃO OBRIGATÓRIA (prazo de 5 dias para contratar, suspensão depois). FECHADA por padrão: só o valor exato "true" liga,
+ * e só vale com a contratação real ABERTA (não se cobra prazo de quem ainda não pode pagar). Enquanto fechada, nenhum prazo é contado.
+ */
+export const adesaoObrigatoriaAtiva = (env: NodeJS.ProcessEnv = process.env): boolean => env.ADESAO_OBRIGATORIA_ATIVA === "true" && !contratacaoRealFechada(env);
 
 export const MENSAGEM_CONTRATACAO_FECHADA = "A contratação online ainda não está aberta. Você pode ler os planos e o contrato; avisaremos quando a contratação for liberada.";
 
