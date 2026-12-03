@@ -21,6 +21,7 @@ import {
 import { CONDICOES_CONTRATUAIS, dataBr, reais, ROTULO_ESTADO, ROTULO_SITUACAO_COBRANCA } from "./formatacao";
 import { ContratosAceitos } from "./ContratosAceitos";
 import { FluxoContrato } from "./FluxoContrato";
+import { MENSAGEM_CONTRATACAO_FECHADA } from "@/lib/licenca/config";
 import { ModalCancelamento } from "./ModalCancelamento";
 import { ModalRenovacao } from "./ModalRenovacao";
 
@@ -77,7 +78,7 @@ export function PainelAssinatura({ painel, ehAdmin, retornoCheckout = null }: Pr
           O controle de licenciamento ainda não está ativado neste ambiente: nenhum acesso é bloqueado. Isso não significa que você já esteja contratado nem que algum pagamento tenha sido feito: só existe assinatura depois que a contratação é concluída e o pagamento confirmado.
         </Alert>
       )}
-      {!painel.assinatura && !painel.checkout && <AvisoModoPagamento asaasConfigurado={painel.asaasConfigurado} ambiente={painel.ambienteAsaas} />}
+      {!painel.assinatura && !painel.checkout && <AvisoModoPagamento asaasConfigurado={painel.asaasConfigurado} ambiente={painel.ambienteAsaas} contratacaoAberta={painel.contratacaoAberta} />}
       {!ehAdmin && <Alert variante="info">Somente administradores da loja podem contratar, renovar ou cancelar. Você pode acompanhar a situação e pagar as cobranças.</Alert>}
 
       {retornoCheckout === "sucesso" && !painel.assinatura && (
@@ -411,7 +412,14 @@ function Progresso({ pagas, total }: { pagas: number; total: number }) {
  * Diz ao cliente, ANTES de contratar, se o pagamento deste ambiente é real. O licenciamento desligado só desliga o BLOQUEIO de acesso:
  * a contratação continua funcionando de verdade sempre que o Asaas está configurado, então a tela não pode sugerir uma simulação.
  */
-export function AvisoModoPagamento({ asaasConfigurado, ambiente }: { asaasConfigurado: boolean; ambiente: string }) {
+export function AvisoModoPagamento({ asaasConfigurado, ambiente, contratacaoAberta = true }: { asaasConfigurado: boolean; ambiente: string; contratacaoAberta?: boolean }) {
+  if (asaasConfigurado && !contratacaoAberta) {
+    return (
+      <Alert variante="info" titulo="Contratação ainda não aberta" data-testid="aviso-contratacao-fechada">
+        {MENSAGEM_CONTRATACAO_FECHADA} Nada é cobrado e nenhum acesso é alterado.
+      </Alert>
+    );
+  }
   if (!asaasConfigurado) {
     return (
       <Alert variante="warning" titulo="Pagamento ainda não disponível" data-testid="aviso-pagamento-indisponivel">

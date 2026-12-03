@@ -9,6 +9,7 @@ import { cancelarCheckoutDoCliente, iniciarCheckout } from "@/services/licenca/c
 import { iniciarCheckoutRegularizacao } from "@/services/licenca/regularizacao-checkout.service";
 import { conciliarAssinatura } from "@/services/licenca/conciliacao.service";
 import { criarAsaasApi } from "@/services/licenca/asaas.client";
+import { contratacaoRealFechada, MENSAGEM_CONTRATACAO_FECHADA } from "@/lib/licenca/config";
 
 /**
  * Ações do CLIENTE na tela Assinatura. Todas usam `licenca: "isento"`: continuam funcionando com a assinatura SUSPENSA
@@ -61,6 +62,8 @@ export interface EntradaContratarAction {
 export async function contratarPlanoAction(entrada: EntradaContratarAction): Promise<ResultadoLicenca & { checkoutUrl?: string; reaproveitado?: boolean }> {
   const acesso = await verificarAcesso("admin", { licenca: "isento" });
   if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
+  // Portão da contratação real, na própria Server Action (e de novo em iniciarCheckout): fechado por padrão.
+  if (contratacaoRealFechada()) return { sucesso: false, erro: MENSAGEM_CONTRATACAO_FECHADA };
   if (!entrada || (entrada.planoCodigo !== "ANUAL" && entrada.planoCodigo !== "MENSAL")) return { sucesso: false, erro: "Escolha um plano." };
   if (typeof entrada.aceiteId !== "string" || entrada.aceiteId.length === 0) return { sucesso: false, erro: "É preciso ler e aceitar o contrato para contratar." };
   try {

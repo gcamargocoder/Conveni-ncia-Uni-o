@@ -4,6 +4,7 @@ import { verificarAcesso, obterIp, obterUserAgent } from "@/lib/auth/servidor";
 import { prisma } from "@/services/prisma/client";
 import { organizacaoAtualOuCriar, organizacaoDaInstalacao } from "@/services/licenca/avaliacao.service";
 import { LicencaErro } from "@/services/licenca/erro";
+import { contratacaoRealFechada, MENSAGEM_CONTRATACAO_FECHADA } from "@/lib/licenca/config";
 import { consultarCep, type EnderecoDoCep } from "@/lib/licenca/cep";
 import {
   listarAceitesDaOrganizacao,
@@ -117,6 +118,8 @@ export interface EntradaAceitarContrato extends EntradaContrato {
 export async function aceitarContratoAction(entrada: EntradaAceitarContrato): Promise<ResultadoContratoAction & { aceiteId?: string; reaproveitado?: boolean }> {
   const acesso = await verificarAcesso("admin", { licenca: "isento" });
   if (!acesso.ok) return { sucesso: false, erro: acesso.erro };
+  // Portão da contratação real: sem ele aberto não se grava aceite de contratação (não há contratação a registrar).
+  if (contratacaoRealFechada()) return { sucesso: false, erro: MENSAGEM_CONTRATACAO_FECHADA };
   if (entrada?.aceite !== true) return { sucesso: false, erro: "Para continuar, marque a caixa confirmando a leitura e o aceite do contrato." };
   try {
     const org = await organizacaoAtualOuCriar();

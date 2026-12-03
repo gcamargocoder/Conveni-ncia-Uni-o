@@ -46,6 +46,7 @@ function painel(extra: Partial<NonNullable<Painel["assinatura"]>> | null, cobran
     licenciamentoAtivo: true,
     asaasConfigurado: true,
     ambienteAsaas: "sandbox",
+    contratacaoAberta: true,
     organizacao: { id: "o1", nome: "Conveniência União", temDocumento: true },
     planos,
     assinatura:
@@ -271,6 +272,16 @@ describe("tela Assinatura — o que o cliente vê", () => {
     const indisponivel = render({ ...painel(null), licenciamentoAtivo: false, asaasConfigurado: false, ambienteAsaas: "sandbox" });
     expect(indisponivel).toContain("Pagamento ainda não disponível");
     expect(indisponivel).not.toContain("Contratação com pagamento real");
+  });
+  it("contratação real FECHADA: aviso claro no lugar do aviso de pagamento real; leitura do contrato segue liberada", () => {
+    const fechada = render({ ...painel(null), asaasConfigurado: true, ambienteAsaas: "production", contratacaoAberta: false });
+    expect(fechada).toContain("Contratação ainda não aberta");
+    expect(fechada).toContain("contratação online ainda não está aberta");
+    expect(fechada).not.toContain("Contratação com pagamento real");
+    expect(fechada).toContain("Escolha seu plano");
+    const aberta = render({ ...painel(null), asaasConfigurado: true, ambienteAsaas: "production", contratacaoAberta: true });
+    expect(aberta).toContain("Contratação com pagamento real");
+    expect(aberta).not.toContain("Contratação ainda não aberta");
   });
   it("quem já tem assinatura (ou checkout em andamento) não vê o aviso de pagamento real da escolha de plano", () => {
     expect(render({ ...painel({}), asaasConfigurado: true, ambienteAsaas: "production" })).not.toContain("Contratação com pagamento real");
