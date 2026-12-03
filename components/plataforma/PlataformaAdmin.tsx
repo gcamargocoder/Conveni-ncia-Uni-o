@@ -23,7 +23,23 @@ import { FinanceiroPlataforma } from "./FinanceiroPlataforma";
 import { PendenciasPlataforma } from "./PendenciasPlataforma";
 
 type Dados = NonNullable<Awaited<ReturnType<typeof listarPlataformaAction>>>;
-type AcaoModal = { tipo: "SUSPENDER" | "LIBERAR" | "REMOVER" | "CANCELAMENTO" | "CORTESIA"; assinaturaId: string; titulo: string; cobrancaId?: string };
+type AcaoModal = { tipo: "SUSPENDER" | "LIBERAR" | "REMOVER" | "CANCELAMENTO" | "CORTESIA"; assinaturaId: string; titulo: string; cobrancaId?: string; cliente?: string; parcela?: number };
+
+/** Mesmos limites do servidor (admin.service.ts): a tela só orienta; quem decide é o servidor. */
+export const CORTESIA_MIN_DIAS = 1;
+export const CORTESIA_MAX_DIAS = 365;
+export const JUSTIFICATIVA_MIN = 10;
+
+/** Mensagem do que falta para conceder a cortesia, ou null se os dados estão completos. */
+export function validarCortesia(dias: string, justificativa: string): string | null {
+  const n = Number(dias);
+  if (dias.trim() === "" || !Number.isInteger(n) || n < CORTESIA_MIN_DIAS || n > CORTESIA_MAX_DIAS) return `Informe os dias de cortesia: número inteiro de ${CORTESIA_MIN_DIAS} a ${CORTESIA_MAX_DIAS}.`;
+  if (justificativa.trim().length < JUSTIFICATIVA_MIN) return `A justificativa precisa ter pelo menos ${JUSTIFICATIVA_MIN} caracteres (${justificativa.trim().length}/${JUSTIFICATIVA_MIN}).`;
+  return null;
+}
+
+export const MENSAGEM_SEM_INADIMPLENCIA =
+  "Nenhuma assinatura com parcela vencida e não paga. A cortesia só vale para parcela vencida; um cliente que ainda aguarda o primeiro pagamento (ou que ainda não contratou) já tem o acesso liberado.";
 
 /**
  * Administração da plataforma SYSGC (proprietário do SaaS). A autorização é do servidor (sessão da plataforma +
@@ -39,6 +55,20 @@ export function PlataformaAdmin() {
   const [ate, setAte] = useState("");
   const [efetivo, setEfetivo] = useState("");
   const [diasCortesia, setDiasCortesia] = useState("");
+  const [erroModal, setErroModal] = useState<string | null>(null);
+
+  function abrirModal(m: AcaoModal) {
+    setJustificativa("");
+    setAte("");
+    setEfetivo("");
+    setDiasCortesia("");
+    setErroModal(null);
+    setModal(m);
+  }
+  function fecharModal() {
+    setModal(null);
+    setErroModal(null);
+  }
 
   const carregar = useCallback(() => {
     void listarPlataformaAction().then((r) => (r.sucesso ? (setDados(r), setErro(null)) : setErro(r.erro ?? "Falha ao carregar.")));
@@ -51,12 +81,17 @@ export function PlataformaAdmin() {
       if (r.sucesso) {
         mostrar("success", ok);
         setModal(null);
+        setErroModal(null);
         setJustificativa("");
         setAte("");
         setEfetivo("");
         setDiasCortesia("");
         carregar();
-      } else mostrar("danger", r.erro ?? "Falha.");
+      } else {
+        // o erro fica DENTRO do modal (não só no aviso passageiro) para que ninguém ache que o clique não fez nada
+        setErroModal(r.erro ?? "Falha.");
+        mostrar("danger", r.erro ?? "Falha.");
+      }
     });
   }
 
@@ -82,10 +117,11 @@ export function PlataformaAdmin() {
       {erro && <Alert variante="danger">{erro}</Alert>}
       {!dados && !erro && <p className="text-sm text-slate-500">Carregando…</p>}
 
-      {dados?.assinaturas && dados.assinaturas.some((a) => a.inadimplencia) && (
+      {dados?.assinaturas && (
         <Card semPadding className="overflow-x-auto" data-testid="inadimplencia">
           <h2 className="px-5 pt-4 pb-1 text-sm font-semibold text-slate-700">Inadimplência e prazo de cortesia</h2>
           <p className="px-5 pb-3 text-xs text-slate-500">A cortesia não quita a parcela, não altera vencimento nem valor e não cancela a recorrência do Asaas. Cada concessão fica registrada para sempre.</p>
+          {!dados.assinaturas.some((a) => a.inadimplencia) && <p className="px-5 pb-4 text-sm text-slate-500" data-testid="cortesia-vazio">{MENSAGEM_SEM_INADIMPLENCIA}</p>}
           <div className="flex flex-col divide-y divide-slate-100">
             {dados.assinaturas.filter((a) => a.inadimplencia).map((a) => {
               const i = a.inadimplencia!;
@@ -96,7 +132,7 @@ export function PlataformaAdmin() {
                       {a.organizacao} — parcela {i.parcela} ({reais(i.valorCentavos)})
                       {i.recusada && <span className="ml-2 text-xs font-normal text-warning-700">cobrança automática recusada (contrato vigente)</span>}
                     </p>
-                    <Button tamanho="sm" variante="secondary" onClick={() => setModal({ tipo: "CORTESIA", assinaturaId: a.assinaturaId, cobrancaId: i.cobrancaId, titulo: "Conceder prazo adicional de cortesia" })}>Conceder cortesia</Button>
+                    <Button tamanho="sm" variante="secondary" onClick={() => abrirModal({ tipo: "CORTESIA", assinaturaId: a.assinaturaId, cobrancaId: i.cobrancaId, cliente: a.organizacao, parcela: i.parcela, titulo: "Conceder prazo adicional de cortesia" })}>Conceder cortesia</Button>
                   </div>
                   <dl className="grid grid-cols-2 lg:grid-cols-5 gap-2 text-xs">
                     <div><dt className="text-slate-500">1. Vencimento original</dt><dd className="font-semibold">{dataBr(i.vencimento)}</dd></div>
@@ -187,14 +223,14 @@ export function PlataformaAdmin() {
                       <div className="flex flex-wrap justify-end gap-1.5">
                         <Button variante="secondary" tamanho="sm" disabled={pendente} onClick={() => rodar(() => conciliarAssinaturaAction(a.assinaturaId), "Conciliação executada.")}>Conciliar</Button>
                         {a.override ? (
-                          <Button variante="secondary" tamanho="sm" onClick={() => setModal({ tipo: "REMOVER", assinaturaId: a.assinaturaId, titulo: "Remover ação manual" })}>Remover ação manual</Button>
+                          <Button variante="secondary" tamanho="sm" onClick={() => abrirModal({ tipo: "REMOVER", assinaturaId: a.assinaturaId, titulo: "Remover ação manual" })}>Remover ação manual</Button>
                         ) : (
                           <>
-                            <Button variante="secondary" tamanho="sm" onClick={() => setModal({ tipo: "LIBERAR", assinaturaId: a.assinaturaId, titulo: "Liberar temporariamente" })}>Liberar</Button>
-                            <Button variante="danger" tamanho="sm" onClick={() => setModal({ tipo: "SUSPENDER", assinaturaId: a.assinaturaId, titulo: "Suspender acesso" })}>Suspender</Button>
+                            <Button variante="secondary" tamanho="sm" onClick={() => abrirModal({ tipo: "LIBERAR", assinaturaId: a.assinaturaId, titulo: "Liberar temporariamente" })}>Liberar</Button>
+                            <Button variante="danger" tamanho="sm" onClick={() => abrirModal({ tipo: "SUSPENDER", assinaturaId: a.assinaturaId, titulo: "Suspender acesso" })}>Suspender</Button>
                           </>
                         )}
-                        {a.cancelamentoSolicitado && <Button variante="secondary" tamanho="sm" onClick={() => setModal({ tipo: "CANCELAMENTO", assinaturaId: a.assinaturaId, titulo: "Aprovar cancelamento" })}>Aprovar cancelamento</Button>}
+                        {a.cancelamentoSolicitado && <Button variante="secondary" tamanho="sm" onClick={() => abrirModal({ tipo: "CANCELAMENTO", assinaturaId: a.assinaturaId, titulo: "Aprovar cancelamento" })}>Aprovar cancelamento</Button>}
                       </div>
                     </td>
                   </tr>
@@ -261,19 +297,26 @@ export function PlataformaAdmin() {
       <Modal
         aberto={modal !== null}
         titulo={modal?.titulo ?? ""}
-        onFechar={() => setModal(null)}
+        onFechar={fecharModal}
         rodape={
           <>
-            <Button variante="secondary" tamanho="sm" onClick={() => setModal(null)}>Voltar</Button>
-            <Button tamanho="sm" disabled={pendente || justificativa.trim().length < 10} onClick={confirmarModal}>Confirmar</Button>
+            <Button variante="secondary" tamanho="sm" onClick={fecharModal}>Voltar</Button>
+            <Button tamanho="sm" disabled={pendente || justificativa.trim().length < JUSTIFICATIVA_MIN || (modal?.tipo === "CORTESIA" && validarCortesia(diasCortesia, justificativa) !== null)} onClick={confirmarModal}>{modal?.tipo === "CORTESIA" ? "Confirmar concessão" : "Confirmar"}</Button>
           </>
         }
       >
         <div className="flex flex-col gap-3">
+          {modal?.tipo === "CORTESIA" && (
+            <Alert variante="info" data-testid="cortesia-resumo">
+              Prazo adicional para {modal.cliente ?? "o cliente"}{modal.parcela ? ` (parcela ${modal.parcela})` : ""}. A cortesia não quita a parcela, não altera vencimento nem valor e não cancela a recorrência: só adia a suspensão. A concessão fica registrada na auditoria com o seu nome, o período e a justificativa.
+            </Alert>
+          )}
           <Input rotulo="Justificativa (mínimo 10 caracteres — fica na auditoria)" value={justificativa} onChange={(e) => setJustificativa(e.target.value)} maxLength={500} />
-          {modal?.tipo === "CORTESIA" && <Input rotulo="Dias adicionais de cortesia" type="number" min={1} value={diasCortesia} onChange={(e) => setDiasCortesia(e.target.value)} />}
+          {modal?.tipo === "CORTESIA" && <Input rotulo={`Dias adicionais de cortesia (${CORTESIA_MIN_DIAS} a ${CORTESIA_MAX_DIAS})`} type="number" min={CORTESIA_MIN_DIAS} max={CORTESIA_MAX_DIAS} step={1} value={diasCortesia} onChange={(e) => setDiasCortesia(e.target.value)} />}
           {modal?.tipo === "LIBERAR" && <Input rotulo="Liberado até (no máximo 30 dias)" type="date" value={ate} onChange={(e) => setAte(e.target.value)} />}
           {modal?.tipo === "CANCELAMENTO" && <Input rotulo="Cancelamento efetivo em" type="date" value={efetivo} onChange={(e) => setEfetivo(e.target.value)} />}
+          {modal?.tipo === "CORTESIA" && validarCortesia(diasCortesia, justificativa) && <p className="text-xs text-slate-500" data-testid="cortesia-pendencia">{validarCortesia(diasCortesia, justificativa)}</p>}
+          {erroModal && <Alert variante="danger" data-testid="erro-modal">{erroModal}</Alert>}
         </div>
       </Modal>
     </main>

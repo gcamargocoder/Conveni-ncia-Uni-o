@@ -74,9 +74,10 @@ export function PainelAssinatura({ painel, ehAdmin, retornoCheckout = null }: Pr
 
       {!painel.licenciamentoAtivo && (
         <Alert variante="info" titulo="Modo de implantação">
-          O controle de licenciamento ainda não está ativado neste ambiente: nenhum acesso é bloqueado. As informações abaixo mostram como a assinatura funcionará.
+          O controle de licenciamento ainda não está ativado neste ambiente: nenhum acesso é bloqueado. Isso não significa que você já esteja contratado nem que algum pagamento tenha sido feito: só existe assinatura depois que a contratação é concluída e o pagamento confirmado.
         </Alert>
       )}
+      {!painel.assinatura && !painel.checkout && <AvisoModoPagamento asaasConfigurado={painel.asaasConfigurado} ambiente={painel.ambienteAsaas} />}
       {!ehAdmin && <Alert variante="info">Somente administradores da loja podem contratar, renovar ou cancelar. Você pode acompanhar a situação e pagar as cobranças.</Alert>}
 
       {retornoCheckout === "sucesso" && !painel.assinatura && (
@@ -403,5 +404,31 @@ function Progresso({ pagas, total }: { pagas: number; total: number }) {
     <div className="mt-2 h-1.5 rounded-full bg-slate-100" role="progressbar" aria-valuemin={0} aria-valuemax={total} aria-valuenow={pagas} aria-label="Mensalidades pagas">
       <div className="h-full rounded-full bg-brand-600" style={{ width: `${Math.min((pagas / total) * 100, 100)}%` }} />
     </div>
+  );
+}
+
+/**
+ * Diz ao cliente, ANTES de contratar, se o pagamento deste ambiente é real. O licenciamento desligado só desliga o BLOQUEIO de acesso:
+ * a contratação continua funcionando de verdade sempre que o Asaas está configurado, então a tela não pode sugerir uma simulação.
+ */
+export function AvisoModoPagamento({ asaasConfigurado, ambiente }: { asaasConfigurado: boolean; ambiente: string }) {
+  if (!asaasConfigurado) {
+    return (
+      <Alert variante="warning" titulo="Pagamento ainda não disponível" data-testid="aviso-pagamento-indisponivel">
+        A integração de pagamento ainda não está configurada neste ambiente. Você pode ler o contrato, mas não é possível concluir a contratação agora.
+      </Alert>
+    );
+  }
+  if (ambiente === "production") {
+    return (
+      <Alert variante="warning" titulo="Contratação com pagamento real" data-testid="aviso-pagamento-real">
+        Ao aceitar o contrato e seguir para o pagamento seguro, você contrata de fato: a primeira mensalidade será cobrada no cartão informado e a recorrência começa. Se só quer conhecer o contrato, leia-o e volte sem aceitar: nada é cobrado antes do aceite e do pagamento.
+      </Alert>
+    );
+  }
+  return (
+    <Alert variante="info" titulo="Ambiente de testes" data-testid="aviso-pagamento-teste">
+      Este ambiente usa o Asaas de testes (Sandbox): nenhum pagamento é real.
+    </Alert>
   );
 }
