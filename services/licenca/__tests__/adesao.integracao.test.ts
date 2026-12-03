@@ -768,8 +768,10 @@ describe("pré-cadastro", () => {
     expect(JSON.stringify(op)).not.toContain(DOC);
     expect(JSON.stringify(op)).not.toContain("loja@exemplo.com");
     expect(JSON.stringify(op)).not.toContain("Rua das Flores");
+    expect(op.painel?.contratosAceitos).toEqual([]);
     await logoutAction();
     await entrarComo("admin@loja.com");
+    await prisma.contratoAceite.count(); // (o aceite do administrador é verificado nos testes de contrato; aqui só a ausência para o operador)
     const adm = await obterPainelAssinaturaAction();
     expect(adm.painel?.preCadastro?.dados.documento).toBe(DOC);
   });
